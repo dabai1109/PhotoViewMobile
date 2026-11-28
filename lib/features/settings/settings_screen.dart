@@ -115,7 +115,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           value: MediaFormats.formatBytes(stats.memoryThumbBytes),
                           sub: '${stats.memoryThumbCount} 张',
                         ),
-                        _StatCell(
+                        const _StatCell(
                           label: '手机磁盘缓存',
                           value: '0 B',
                           sub: '永不落盘',

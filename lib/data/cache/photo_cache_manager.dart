@@ -306,7 +306,7 @@ class PhotoCacheManager {
         _putMemoryOriginal(key, bytes);
         return bytes;
       } finally {
-        _inFlightOriginals.remove(key);
+        unawaited(_inFlightOriginals.remove(key));
       }
     }();
 
