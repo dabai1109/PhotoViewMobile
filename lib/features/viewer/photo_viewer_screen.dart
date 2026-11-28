@@ -17,9 +17,9 @@ import 'widgets/exif_detail_sheet.dart';
 import 'widgets/interactive_photo_page.dart';
 
 /// 沉浸式原片大图查看器：
-/// - 进入即暂停后台缩略图排队，让当前原图独享原生专属通道与 Wi-Fi 带宽
-/// - 严格先加载当前原图，就绪后再低干扰预加载下 1 张至本地 1 GB 上限缓存
-/// - 按需拉取 EXIF 元数据 + 一键无损保存原片到系统相册
+/// - 进入即暂停后台缩略图排队，复用已连好的稳定 SMB 主会话 0 握手直拉原图
+/// - 严格先加载当前原图，就绪后再低干扰预加载下 1 张；切换页面立刻取消旧预加载不抢带宽
+/// - 实时显示加载百分比、已传输体积与局域网传输速率
 class PhotoViewerScreen extends StatefulWidget {
   const PhotoViewerScreen({
     super.key,
@@ -51,24 +51,26 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   // 下拉关闭手势状态
   double _dragOffsetY = 0;
 
-  // 缓存每页已就绪的原片与加载进度
+  // 缓存每页已就绪的原片与实时加载进度
   final Map<String, File> _readyOriginals = <String, File>{};
-  final Map<String, double?> _loadingProgress = <String, double?>{};
+  final Map<String, PhotoLoadProgress?> _loadingProgress =
+      <String, PhotoLoadProgress?>{};
   final Map<String, Future<PhotoExif>> _exifFutures = <String, Future<PhotoExif>>{};
   Timer? _preloadTimer;
+  String? _activePreloadTaskId;
 
   @override
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex.clamp(0, widget.photos.length - 1);
     _pageController = PageController(initialPage: _currentIndex);
-    // 立即暂停画廊缩略图排队，把全部带宽留给当前原图
+    // 立即暂停画廊缩略图排队，把全部带宽与连接留给当前原图
     widget.deps.cacheManager.pauseThumbnails();
   }
 
   @override
   void dispose() {
-    _preloadTimer?.cancel();
+    _cancelPendingPreload();
     widget.deps.cacheManager.resumeThumbnails();
     _pageController.dispose();
     super.dispose();
@@ -76,14 +78,24 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
   SmbEntry get _currentEntry => widget.photos[_currentIndex];
 
-  /// 仅在当前原图渲染完成后，延迟 180ms 低干扰预加载下 1 张原片
+  void _cancelPendingPreload() {
+    _preloadTimer?.cancel();
+    _preloadTimer = null;
+    final taskId = _activePreloadTaskId;
+    _activePreloadTaskId = null;
+    if (taskId != null) {
+      unawaited(widget.deps.repositoryFor(widget.source).cancelDownload(taskId));
+    }
+  }
+
+  /// 仅在当前原图渲染完成后，延迟 240ms 低干扰预加载下 1 张原片
   void _scheduleNextPreloadAfterCurrentReady(int readyIndex) {
     if (!widget.deps.sourceStore.settings.preloadAdjacentOriginals) return;
     if (readyIndex != _currentIndex) return;
     _preloadTimer?.cancel();
-    _preloadTimer = Timer(const Duration(milliseconds: 180), () {
+    _preloadTimer = Timer(const Duration(milliseconds: 240), () {
       if (!mounted || readyIndex != _currentIndex) return;
-      widget.deps.cacheManager.preloadNextOriginal(
+      _activePreloadTaskId = widget.deps.cacheManager.preloadNextOriginal(
         repository: widget.deps.repositoryFor(widget.source),
         source: widget.source,
         photos: widget.photos,
@@ -154,6 +166,18 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     );
   }
 
+  String _formatLoadingStatus(PhotoLoadProgress? progress) {
+    if (progress == null || progress.bytesReceived <= 0) {
+      return '原片高速读取中...';
+    }
+    final pct = (progress.fraction * 100).round();
+    final receivedStr = MediaFormats.formatBytes(progress.bytesReceived);
+    final speedStr = progress.bytesPerSecond >= 1024
+        ? ' · ${MediaFormats.formatBytes(progress.bytesPerSecond.round())}/s'
+        : '';
+    return '原片加载 $pct% ($receivedStr$speedStr)';
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
@@ -204,7 +228,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                       : const BouncingScrollPhysics(),
                   itemCount: widget.photos.length,
                   onPageChanged: (int idx) {
-                    _preloadTimer?.cancel();
+                    _cancelPendingPreload();
                     setState(() {
                       _currentIndex = idx;
                       _currentZoomed = false;
@@ -234,9 +258,9 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                           _scheduleNextPreloadAfterCurrentReady(index);
                         }
                       },
-                      onProgressChanged: (double? fraction) {
+                      onProgressChanged: (PhotoLoadProgress? p) {
                         if (mounted) {
-                          setState(() => _loadingProgress[item.path] = fraction);
+                          setState(() => _loadingProgress[item.path] = p);
                         }
                       },
                     );
@@ -252,7 +276,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                 left: 0,
                 right: 0,
                 child: LinearProgressIndicator(
-                  value: progress > 0.06 ? progress : null,
+                  value: progress.fraction > 0.04 ? progress.fraction : null,
                   minHeight: 2.2,
                   backgroundColor: Colors.transparent,
                   valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
@@ -321,7 +345,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
               ),
             ),
 
-            // 底部悬浮玻璃工具栏（原片状态 + 一键无损存原片 + EXIF 拍摄详情）
+            // 底部悬浮玻璃工具栏（原片状态与实时速率 + 一键无损存原片 + EXIF 拍摄详情）
             AnimatedPositioned(
               duration: const Duration(milliseconds: 200),
               curve: Curves.easeOutCubic,
@@ -357,12 +381,18 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                     ),
                                   ),
                                   const SizedBox(width: 6),
-                                  Text(
-                                    isOriginalReady ? '原片已就绪' : '专属通道高速加载中',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
+                                  Expanded(
+                                    child: Text(
+                                      isOriginalReady
+                                          ? '原片已就绪'
+                                          : _formatLoadingStatus(progress),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: AppTheme.tabularDigits.copyWith(
+                                        color: Colors.white,
+                                        fontSize: 12.2,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
                                   ),
                                 ],

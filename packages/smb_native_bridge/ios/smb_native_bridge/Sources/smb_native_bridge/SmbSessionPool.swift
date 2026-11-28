@@ -53,10 +53,11 @@ struct SmbConnectionConfig: Sendable {
     }
 }
 
-/// 线程安全的 AMSMB2 双通道长连接池：
-/// - "main" 通道：目录列表、缩略图与 EXIF 共用已建立的稳定连接（避免并发重复 connectShare 与互相踢断）
-/// - "original" 通道：原图下载独享独立连接，打开原图不与缩略图争抢队列
-/// - 通过 pendingConnects 连接去重，彻底消除 Swift Actor 重入并发覆盖连接的问题
+/// 线程安全的 AMSMB2 单一稳定长连接池：
+/// - 同一共享源所有操作（目录/缩略图/原图/EXIF）统一复用已建立的稳定连接，
+///   彻底避免向同一 Windows/NAS 主机发起第二条并发 SMB 会话时触发连接限流或握手挂死 30 秒
+/// - 通过 pendingConnects 合并并发握手，避免 Actor 重入覆盖与互踢
+/// - 原图下载享有最高优先级，进行中时自动拦截后台缩略图让路
 actor SmbSessionPool {
     private struct PooledSession {
         let manager: SMB2Manager
@@ -105,6 +106,7 @@ actor SmbSessionPool {
 
     private var sessions: [String: PooledSession] = [:]
     private var pendingConnects: [String: Task<SMB2Manager, Error>] = [:]
+    private var activeOriginalTasks: Int = 0
     private let cancelRegistry = CancelRegistry()
     private let maxIdleSeconds: TimeInterval = 150
     private let operationTimeoutSeconds: TimeInterval = 25.0
@@ -129,14 +131,14 @@ actor SmbSessionPool {
             _ = try await listShares(config: config)
             return true
         }
-        let manager = try await acquireConnectedManager(config: config, channel: "main")
+        let manager = try await acquireConnectedManager(config: config)
         _ = try await manager.contentsOfDirectory(atPath: "")
         return true
     }
 
     /// 列出目录内容（包含文件夹与支持的图片格式）
     func listDirectory(config: SmbConnectionConfig, path: String) async throws -> [[String: Any]] {
-        let manager = try await acquireConnectedManager(config: config, channel: "main")
+        let manager = try await acquireConnectedManager(config: config)
         let normalized = normalizePath(path)
         let rawEntries = try await manager.contentsOfDirectory(atPath: normalized)
 
@@ -177,7 +179,7 @@ actor SmbSessionPool {
         return results
     }
 
-    /// 极速缩略图加载：复用已建立的 main 稳定会话，遇异常仅安全失效该出错会话并重试 1 次
+    /// 极速缩略图加载：复用单一稳定长连接，原图高优加载期间主动让路
     func fetchThumbnail(
         config: SmbConnectionConfig,
         path: String,
@@ -185,8 +187,17 @@ actor SmbSessionPool {
         quality: Int,
         preferExifHeader: Bool
     ) async throws -> [String: Any] {
+        // 若当前正在高优加载原图，让路避免排队阻塞原图
+        if activeOriginalTasks > 0 {
+            throw NSError(
+                domain: "SmbSessionPool",
+                code: NSUserCancelledError,
+                userInfo: [NSLocalizedDescriptionKey: "正在优先加载原图"]
+            )
+        }
+
         let normalized = normalizePath(path)
-        let manager = try await acquireConnectedManager(config: config, channel: "main")
+        let manager = try await acquireConnectedManager(config: config)
 
         do {
             return try await fetchThumbnailWithManager(
@@ -197,9 +208,11 @@ actor SmbSessionPool {
                 preferExifHeader: preferExifHeader
             )
         } catch {
-            // 仅在失效对象匹配时移除，不主动踢断其他并发任务正在使用的健康会话
-            invalidateManagerIfSame(config: config, channel: "main", failedManager: manager)
-            let freshManager = try await acquireConnectedManager(config: config, channel: "main")
+            invalidateManagerIfSame(config: config, failedManager: manager)
+            if activeOriginalTasks > 0 {
+                throw error
+            }
+            let freshManager = try await acquireConnectedManager(config: config)
             return try await fetchThumbnailWithManager(
                 manager: freshManager,
                 normalizedPath: normalized,
@@ -236,6 +249,15 @@ actor SmbSessionPool {
             }
         }
 
+        // 若刚准备走完整原图解码时用户已点开大图，立刻让路给原图
+        if activeOriginalTasks > 0 {
+            throw NSError(
+                domain: "SmbSessionPool",
+                code: NSUserCancelledError,
+                userInfo: [NSLocalizedDescriptionKey: "正在优先加载原图"]
+            )
+        }
+
         // Phase 2: 回退读取完整原图并在原生侧 ImageIO 硬解降采样
         let fullData = try await manager.contents(atPath: normalizedPath)
         guard let downsampled = ImageThumbnailExtractor.downsampleFullData(
@@ -261,7 +283,7 @@ actor SmbSessionPool {
 
     /// 仅读取文件前 192KB 头部快速提取完整 EXIF 元数据
     func fetchExif(config: SmbConnectionConfig, path: String) async throws -> [String: Any] {
-        let manager = try await acquireConnectedManager(config: config, channel: "main")
+        let manager = try await acquireConnectedManager(config: config)
         let normalized = normalizePath(path)
 
         let headerLength: UInt64 = 196_608
@@ -277,7 +299,7 @@ actor SmbSessionPool {
         return ImageThumbnailExtractor.parseExif(from: fullData)
     }
 
-    /// 流式读取原图字节至内存（走专属 original 高优通道）
+    /// 流式读取原图字节至内存（直接复用已连好的稳定会话，0 握手延迟）
     func readFileBytes(
         config: SmbConnectionConfig,
         remotePath: String,
@@ -285,8 +307,11 @@ actor SmbSessionPool {
         onProgress: @Sendable @escaping (Int64, Int64) -> Void
     ) async throws -> Data {
         clearCancelFlag(taskId: taskId)
+        activeOriginalTasks += 1
+        defer { activeOriginalTasks = max(0, activeOriginalTasks - 1) }
+
         let normalized = normalizePath(remotePath)
-        let manager = try await acquireConnectedManager(config: config, channel: "original")
+        let manager = try await acquireConnectedManager(config: config)
 
         do {
             return try await readFileBytesWithManager(
@@ -304,8 +329,8 @@ actor SmbSessionPool {
                     userInfo: [NSLocalizedDescriptionKey: "加载已取消"]
                 )
             }
-            invalidateManagerIfSame(config: config, channel: "original", failedManager: manager)
-            let freshManager = try await acquireConnectedManager(config: config, channel: "original")
+            invalidateManagerIfSame(config: config, failedManager: manager)
+            let freshManager = try await acquireConnectedManager(config: config)
             return try await readFileBytesWithManager(
                 manager: freshManager,
                 normalizedPath: normalized,
@@ -345,7 +370,7 @@ actor SmbSessionPool {
         return data
     }
 
-    /// 流式下载原片到本地缓存路径（走专属 original 高优通道，遇断开自动重连重试 1 次）
+    /// 流式下载原片到本地 1 GB 上限缓存路径（直接复用已连通的主会话，0 新连接握手延迟）
     func downloadToFile(
         config: SmbConnectionConfig,
         remotePath: String,
@@ -354,13 +379,16 @@ actor SmbSessionPool {
         onProgress: @Sendable @escaping (Int64, Int64) -> Void
     ) async throws {
         clearCancelFlag(taskId: taskId)
+        activeOriginalTasks += 1
+        defer { activeOriginalTasks = max(0, activeOriginalTasks - 1) }
+
         let normalized = normalizePath(remotePath)
         let destinationURL = URL(fileURLWithPath: localFilePath)
 
         let parentDir = destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
-        let manager = try await acquireConnectedManager(config: config, channel: "original")
+        let manager = try await acquireConnectedManager(config: config)
         do {
             try await downloadToFileWithManager(
                 manager: manager,
@@ -379,9 +407,9 @@ actor SmbSessionPool {
                     userInfo: [NSLocalizedDescriptionKey: "下载已取消"]
                 )
             }
-            invalidateManagerIfSame(config: config, channel: "original", failedManager: manager)
+            invalidateManagerIfSame(config: config, failedManager: manager)
             try? FileManager.default.removeItem(at: destinationURL)
-            let freshManager = try await acquireConnectedManager(config: config, channel: "original")
+            let freshManager = try await acquireConnectedManager(config: config)
             try await downloadToFileWithManager(
                 manager: freshManager,
                 normalizedPath: normalized,
@@ -437,7 +465,7 @@ actor SmbSessionPool {
         }
     }
 
-    // MARK: - 内部会话管理（连接去重，绝不并发互踩）
+    // MARK: - 内部会话管理（单一稳定连接 + 并发握手去重）
 
     private func createManager(config: SmbConnectionConfig) throws -> SMB2Manager {
         let serverURL = try config.buildServerURL()
@@ -452,14 +480,7 @@ actor SmbSessionPool {
         return manager
     }
 
-    private func sessionKey(config: SmbConnectionConfig, channel: String) -> String {
-        "\(config.poolKey)#\(channel)"
-    }
-
-    private func acquireConnectedManager(
-        config: SmbConnectionConfig,
-        channel: String
-    ) async throws -> SMB2Manager {
+    private func acquireConnectedManager(config: SmbConnectionConfig) async throws -> SMB2Manager {
         guard !config.shareName.isEmpty else {
             throw NSError(
                 domain: "SmbSessionPool",
@@ -469,9 +490,8 @@ actor SmbSessionPool {
         }
 
         let now = Date()
-        let key = sessionKey(config: config, channel: channel)
+        let key = config.poolKey
 
-        // 仅清理超时空闲会话的映射引用，避免误断仍在活跃读写的会话
         let expiredKeys = sessions
             .filter { $0.key != key && now.timeIntervalSince($0.value.lastUsed) > maxIdleSeconds }
             .map(\.key)
@@ -488,7 +508,6 @@ actor SmbSessionPool {
             sessions.removeValue(forKey: key)
         }
 
-        // 若同一通道已有正在进行的握手任务，直接合并等待，彻底消除并发重复 connectShare
         if let inFlight = pendingConnects[key] {
             return try await inFlight.value
         }
@@ -512,24 +531,18 @@ actor SmbSessionPool {
         }
     }
 
-    /// 失效指定共享源的全部通道会话
+    /// 失效指定共享源的会话
     func invalidateSession(config: SmbConnectionConfig) async {
-        let prefix = "\(config.poolKey)#"
-        for k in sessions.keys.filter({ $0.hasPrefix(prefix) }) {
-            sessions.removeValue(forKey: k)
-        }
-        for k in pendingConnects.keys.filter({ $0.hasPrefix(prefix) }) {
-            pendingConnects.removeValue(forKey: k)?.cancel()
-        }
+        let key = config.poolKey
+        sessions.removeValue(forKey: key)
+        pendingConnects.removeValue(forKey: key)?.cancel()
     }
 
-    /// 仅当当前池中仍是同一个失败实例时才移除，绝不强行踢断新建立的健康会话
     private func invalidateManagerIfSame(
         config: SmbConnectionConfig,
-        channel: String,
         failedManager: SMB2Manager
     ) {
-        let key = sessionKey(config: config, channel: channel)
+        let key = config.poolKey
         if let current = sessions[key], current.manager === failedManager {
             sessions.removeValue(forKey: key)
         }

@@ -263,7 +263,7 @@ class SmbSessionManager {
         val normalized = normalizePath(remotePath)
 
         return try {
-            withPooledShare(config, channel = "original") { share ->
+            withPooledShare(config, channel = "main") { share ->
                 val totalSize = share.getFileInformation(normalized).standardInformation.endOfFile
                 val initialCapacity = if (totalSize in 1..(64L * 1024 * 1024)) totalSize.toInt() else 256 * 1024
                 val out = ByteArrayOutputStream(initialCapacity)
@@ -314,7 +314,7 @@ class SmbSessionManager {
         destFile.parentFile?.mkdirs()
 
         try {
-            withPooledShare(config, channel = "original") { share ->
+            withPooledShare(config, channel = "main") { share ->
                 val totalSize = share.getFileInformation(normalized).standardInformation.endOfFile
                 val chunkSize = optimalReadChunkSize(share, 256 * 1024)
                 share.openFile(

@@ -390,26 +390,28 @@ class PhotoCacheManager {
     return future;
   }
 
-  /// 仅在当前原图渲染完成后，低干扰预加载下一张原片至本地 1 GB 缓存（绝不抢主图带宽）
-  void preloadNextOriginal({
+  /// 仅在当前原图渲染完成后，低干扰预加载下一张原片至本地 1 GB 缓存（返回可取消的 taskId，滑走时可立刻中断）
+  String? preloadNextOriginal({
     required SmbRepository repository,
     required SmbSource source,
     required List<SmbEntry> photos,
     required int currentIndex,
   }) {
     final nextIndex = currentIndex + 1;
-    if (nextIndex < 0 || nextIndex >= photos.length) return;
-    if (_inFlightOriginals.isNotEmpty) return;
+    if (nextIndex < 0 || nextIndex >= photos.length) return null;
+    if (_inFlightOriginals.isNotEmpty) return null;
 
     final nextEntry = photos[nextIndex];
+    final taskId = 'preload_${buildOriginalKey(source, nextEntry)}';
     unawaited(
       loadOriginalFile(
         repository: repository,
         source: source,
         entry: nextEntry,
-        taskId: 'preload_${buildOriginalKey(source, nextEntry)}',
+        taskId: taskId,
       ).catchError((_) => _originalFileFor(source, nextEntry)),
     );
+    return taskId;
   }
 
   /// 强制执行本地磁盘缓存总配额限制（严格不超过 maxDiskBytes，默认 1 GB）
