@@ -22,7 +22,8 @@ ios/Runner/GeneratedPluginRegistrant.*
 *.ipa
 *.dSYM.zip
 
-# Android
+# Android / Gradle
+.gradle/
 android/.gradle/
 android/captures/
 android/local.properties
@@ -32,6 +33,8 @@ android/app/release/
 *.apk
 *.aab
 
-# OS
+# Python / OS
+__pycache__/
+*.pyc
 .DS_Store
 Thumbs.db
