@@ -63,7 +63,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     _currentIndex = widget.initialIndex.clamp(0, widget.photos.length - 1);
     _pageController = PageController(initialPage: _currentIndex);
     _schedulePreloadForIndex(_currentIndex);
-    _warmExifForIndex(_currentIndex);
+    unawaited(_warmExifForIndex(_currentIndex));
   }
 
   @override
@@ -202,7 +202,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                       _currentZoomed = false;
                     });
                     _schedulePreloadForIndex(idx);
-                    _warmExifForIndex(idx);
+                    unawaited(_warmExifForIndex(idx));
                   },
                   itemBuilder: (BuildContext _, int index) {
                     final item = widget.photos[index];

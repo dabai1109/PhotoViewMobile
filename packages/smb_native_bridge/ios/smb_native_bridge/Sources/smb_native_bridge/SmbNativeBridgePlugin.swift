@@ -2,6 +2,7 @@ import Flutter
 import UIKit
 
 /// Flutter <-> iOS 原生 SMB2/3 桥接插件主入口
+@objc(SmbNativeBridgePlugin)
 public class SmbNativeBridgePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     private let sessionPool = SmbSessionPool()
     private let discoveryService = SmbDiscoveryService()

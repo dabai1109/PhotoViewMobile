@@ -447,6 +447,10 @@ class DemoSmbRepository implements SmbRepository {
   @override
   Future<void> disconnectAll() async {}
 
+  Future<void> dispose() async {
+    await _progressController.close();
+  }
+
   _DemoAsset _findAsset(String path) {
     final normalized = path.trim();
     return _assets.firstWhere(

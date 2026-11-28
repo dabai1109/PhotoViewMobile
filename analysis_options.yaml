@@ -6,6 +6,8 @@ analyzer:
     strict-raw-types: true
   errors:
     invalid_annotation_target: ignore
+    # 兼容 Flutter 3.27 ~ 3.50+ 跨版本 SDK（3.50 起内置 material.dart/cupertino.dart 处于迁移弃用期但保持运行兼容）
+    deprecated_member_use: ignore
 
 linter:
   rules:

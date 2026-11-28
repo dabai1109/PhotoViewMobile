@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
@@ -82,7 +84,7 @@ class _AddSourceSheetState extends State<AddSourceSheet> {
     _isGuest = src?.isGuest ?? false;
 
     if (src != null && !src.isGuest) {
-      _loadExistingPassword(src.id);
+      unawaited(_loadExistingPassword(src.id));
     }
   }
 

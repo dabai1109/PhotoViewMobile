@@ -77,6 +77,7 @@ class PhotoCacheManager {
     this.maxCachedOriginals = 16,
     int maxConcurrency = 6,
     Directory? overrideCacheRoot,
+    this.enableDiskCache = true,
   })  : _maxConcurrency = maxConcurrency.clamp(2, 12),
         _overrideCacheRoot = overrideCacheRoot;
 
@@ -84,6 +85,7 @@ class PhotoCacheManager {
   final int maxMemoryItems;
   final int maxCachedOriginals;
   final Directory? _overrideCacheRoot;
+  final bool enableDiskCache;
 
   int _maxConcurrency;
   int _activeThumbJobs = 0;
@@ -188,16 +190,19 @@ class PhotoCacheManager {
           return;
         }
 
-        await _ensureDirs();
-        final diskFile = File('${_thumbsDir!.path}${Platform.pathSeparator}$key.jpg');
+        File? diskFile;
+        if (enableDiskCache) {
+          await _ensureDirs();
+          diskFile = File('${_thumbsDir!.path}${Platform.pathSeparator}$key.jpg');
 
-        // 3. L2 磁盘持久化命中
-        if (await diskFile.exists()) {
-          final diskBytes = await diskFile.readAsBytes();
-          if (diskBytes.isNotEmpty) {
-            _putMemoryThumbnail(key, diskBytes);
-            completer.complete(diskBytes);
-            return;
+          // 3. L2 磁盘持久化命中
+          if (await diskFile.exists()) {
+            final diskBytes = await diskFile.readAsBytes();
+            if (diskBytes.isNotEmpty) {
+              _putMemoryThumbnail(key, diskBytes);
+              completer.complete(diskBytes);
+              return;
+            }
           }
         }
 
@@ -225,7 +230,9 @@ class PhotoCacheManager {
 
         if (result.bytes.isNotEmpty) {
           _putMemoryThumbnail(key, result.bytes);
-          unawaited(_writeBytesSafely(diskFile, result.bytes));
+          if (diskFile != null) {
+            unawaited(_writeBytesSafely(diskFile, result.bytes));
+          }
           completer.complete(result.bytes);
         } else {
           completer.complete(null);

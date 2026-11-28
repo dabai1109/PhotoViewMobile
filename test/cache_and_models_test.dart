@@ -100,6 +100,7 @@ void main() {
     });
 
     tearDown(() async {
+      await demoRepo.dispose();
       if (await tempRoot.exists()) {
         await tempRoot.delete(recursive: true);
       }

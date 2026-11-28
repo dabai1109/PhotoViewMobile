@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_view_mobile/app.dart';
 import 'package:photo_view_mobile/core/di/app_dependencies.dart';
@@ -11,20 +9,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   testWidgets('首页渲染并可一键进入内置暗房演示图库浏览照片', (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
-    final tempDir = await Directory.systemTemp.createTemp('photoview_widget_');
-    addTearDown(() async {
-      if (await tempDir.exists()) {
-        await tempDir.delete(recursive: true);
-      }
-    });
 
     final store = SourceStore();
     final demoRepo = DemoSmbRepository();
+    addTearDown(demoRepo.dispose);
+
     final deps = AppDependencies(
       sourceStore: store,
       nativeRepository: demoRepo,
       demoRepository: demoRepo,
-      cacheManager: PhotoCacheManager(overrideCacheRoot: tempDir),
+      cacheManager: PhotoCacheManager(enableDiskCache: false),
     );
     await deps.init();
 
