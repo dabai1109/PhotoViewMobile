@@ -8,7 +8,7 @@ let package = Package(
     ],
     products: [
         .library(
-            name: "smb_native_bridge",
+            name: "smb-native-bridge",
             targets: ["smb_native_bridge"]
         )
     ],

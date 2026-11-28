@@ -87,6 +87,15 @@ def patch_ios_pbxproj_deployment_target() -> None:
         pbx_path.write_text(updated, encoding="utf-8")
         print(f"[ok] 已同步 Xcode Deployment Target -> 15.0 ({pbx_path})")
 
+    app_fw_plist = ROOT / "ios" / "Flutter" / "AppFrameworkInfo.plist"
+    if app_fw_plist.exists():
+        with app_fw_plist.open("rb") as f:
+            fw_data = plistlib.load(f)
+        fw_data["MinimumOSVersion"] = "15.0"
+        with app_fw_plist.open("wb") as f:
+            plistlib.dump(fw_data, f)
+        print(f"[ok] 已同步 AppFrameworkInfo.plist MinimumOSVersion -> 15.0 ({app_fw_plist})")
+
 
 def patch_android_manifest() -> None:
     manifest_path = ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
