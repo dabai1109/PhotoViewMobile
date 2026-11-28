@@ -1,0 +1,26 @@
+name: photo_view_mobile
+description: 轻量级 iOS/跨平台局域网照片查看器，支持直连 Windows SMB2/3 共享文件夹、EXIF 头部切片极速加载与原片无损保存。
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+  flutter: '>=3.27.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  path_provider: ^2.1.5
+  shared_preferences: ^2.3.5
+  crypto: ^3.0.6
+  smb_native_bridge:
+    path: packages/smb_native_bridge
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

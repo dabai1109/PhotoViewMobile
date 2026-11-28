@@ -1,0 +1,21 @@
+name: smb_native_bridge
+description: iOS (AMSMB2 + ImageIO + Photos + Keychain) 与 Android (smbj + ExifInterface + MediaStore) 原生 SMB2/3 极速照片桥接插件。
+version: 1.0.0
+publish_to: 'none'
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      ios:
+        pluginClass: SmbNativeBridgePlugin
+      android:
+        package: com.photoview.smbnativebridge
+        pluginClass: SmbNativeBridgePlugin

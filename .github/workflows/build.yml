@@ -1,0 +1,85 @@
+name: Build & Verify PhotoViewMobile
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  analyze_and_test:
+    name: Flutter Analyze & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Bootstrap & Get Dependencies
+        run: |
+          flutter create --platforms=ios,android --org com.photoview --project-name photo_view_mobile .
+          python3 scripts/patch_platforms.py
+          flutter pub get
+      - name: Static Analysis
+        run: flutter analyze
+      - name: Run Tests
+        run: flutter test
+
+  build_ios_unsigned_ipa:
+    name: Build iOS Unsigned IPA (AltStore / SideStore / TrollStore)
+    needs: analyze_and_test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Bootstrap iOS Runner & Patch Permissions
+        run: |
+          flutter create --platforms=ios --org com.photoview --project-name photo_view_mobile .
+          python3 scripts/patch_platforms.py
+          flutter pub get
+          if [ -f ios/Podfile ]; then
+            cd ios && pod install --repo-update
+          fi
+      - name: Build iOS Release (No Codesign)
+        run: flutter build ios --release --no-codesign
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -r build/ios/iphoneos/Runner.app build/ipa/Payload/
+          cd build/ipa
+          zip -qr PhotoViewMobile-unsigned.ipa Payload
+      - name: Upload iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoViewMobile-iOS-Unsigned-IPA
+          path: build/ipa/PhotoViewMobile-unsigned.ipa
+
+  build_android_apk:
+    name: Build Android Release APK
+    needs: analyze_and_test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Bootstrap Android & Build APK
+        run: |
+          flutter create --platforms=android --org com.photoview --project-name photo_view_mobile .
+          python3 scripts/patch_platforms.py
+          flutter pub get
+          flutter build apk --release
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoViewMobile-Android-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
