@@ -60,8 +60,31 @@ actor SmbSessionPool {
         var lastUsed: Date
     }
 
+    private final class CancelRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var taskIds: Set<String> = []
+
+        func isCancelled(_ taskId: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return taskIds.contains(taskId)
+        }
+
+        func markCancelled(_ taskId: String) {
+            lock.lock()
+            taskIds.insert(taskId)
+            lock.unlock()
+        }
+
+        func clear(_ taskId: String) {
+            lock.lock()
+            taskIds.remove(taskId)
+            lock.unlock()
+        }
+    }
+
     private var sessions: [String: PooledSession] = [:]
-    private var cancelledTasks: Set<String> = []
+    private let cancelRegistry = CancelRegistry()
     private let maxIdleSeconds: TimeInterval = 180
 
     /// 列出主机上的全部非隐藏共享目录
@@ -238,17 +261,15 @@ actor SmbSessionPool {
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
         let throttle = ProgressThrottle()
-        try await manager.downloadItem(atPath: normalized, to: destinationURL) { [weak self] received, total in
+        let registry = cancelRegistry
+        try await manager.downloadItem(atPath: normalized, to: destinationURL) { received, total in
             if throttle.shouldReport(received: received, total: total) {
                 onProgress(received, total)
             }
-            if let self = self {
-                return !self.isCancelledSync(taskId: taskId)
-            }
-            return true
+            return !registry.isCancelled(taskId)
         }
 
-        if isCancelledSync(taskId: taskId) {
+        if cancelRegistry.isCancelled(taskId) {
             try? FileManager.default.removeItem(at: destinationURL)
             clearCancelFlag(taskId: taskId)
             throw NSError(
@@ -259,27 +280,12 @@ actor SmbSessionPool {
         }
     }
 
-    private let cancelLock = NSLock()
-    private var cancelFlags: Set<String> = []
-
-    nonisolated private func isCancelledSync(taskId: String) -> Bool {
-        cancelLock.lock()
-        defer { cancelLock.unlock() }
-        return cancelFlags.contains(taskId)
-    }
-
     func cancelDownload(taskId: String) {
-        cancelledTasks.insert(taskId)
-        cancelLock.lock()
-        cancelFlags.insert(taskId)
-        cancelLock.unlock()
+        cancelRegistry.markCancelled(taskId)
     }
 
     func clearCancelFlag(taskId: String) {
-        cancelledTasks.remove(taskId)
-        cancelLock.lock()
-        cancelFlags.remove(taskId)
-        cancelLock.unlock()
+        cancelRegistry.clear(taskId)
     }
 
     func disconnectAll() async {
@@ -294,8 +300,7 @@ actor SmbSessionPool {
 
     private func createManager(config: SmbConnectionConfig) throws -> SMB2Manager {
         let serverURL = try config.buildServerURL()
-        let domain = config.domain.isEmpty ? nil : config.domain
-        guard let manager = SMB2Manager(url: serverURL, domain: domain, credential: config.buildCredential()) else {
+        guard let manager = SMB2Manager(url: serverURL, domain: config.domain, credential: config.buildCredential()) else {
             throw NSError(
                 domain: "SmbSessionPool",
                 code: 500,
