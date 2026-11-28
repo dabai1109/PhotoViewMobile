@@ -374,28 +374,32 @@ enum ImageThumbnailExtractor {
         return ctx.makeImage() ?? cgImage
     }
 
-    /// 规范化转换至标准 8-bit sRGB 后编码 JPEG，避免 CMYK/广色域/灰度空间导致渲染发灰
+    /// 编码 JPEG：标准 RGB 图片直接高效编码；仅对 CMYK / 灰度 / 非常规色彩空间重绘至 sRGB 防止发灰
     private static func encodeJpeg(cgImage: CGImage, quality: Int) -> Data? {
         let clamped = CGFloat(max(30, min(98, quality))) / 100.0
         let width = cgImage.width
         let height = cgImage.height
         guard width > 0, height > 0 else { return nil }
 
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        if let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        ) {
-            ctx.setFillColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1.0)
-            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-            if let normalized = ctx.makeImage() {
-                return UIImage(cgImage: normalized).jpegData(compressionQuality: clamped)
+        let needsSrgbConversion = (cgImage.colorSpace?.model != .rgb) || cgImage.bitsPerComponent > 8
+        if needsSrgbConversion {
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) {
+                ctx.setFillColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1.0)
+                ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+                if let normalized = ctx.makeImage(),
+                   let encoded = UIImage(cgImage: normalized).jpegData(compressionQuality: clamped) {
+                    return encoded
+                }
             }
         }
         return UIImage(cgImage: cgImage).jpegData(compressionQuality: clamped)

@@ -7,32 +7,44 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/constants/media_formats.dart';
 import '../models/photo_exif.dart';
 import '../models/smb_entry.dart';
 import '../models/smb_source.dart';
 import '../repositories/smb_repository.dart';
 
-/// 内存缓存与省流统计快照（零手机磁盘持久化占用）
+/// 缓存统计快照（包含本地磁盘 1 GB 硬上限配额信息）
 class CacheStats {
   const CacheStats({
     required this.memoryThumbCount,
-    required this.memoryThumbBytes,
-    required this.memoryOriginalCount,
-    required this.memoryOriginalBytes,
+    required this.memoryBytes,
+    required this.diskThumbCount,
+    required this.diskThumbBytes,
+    required this.diskOriginalCount,
+    required this.diskOriginalBytes,
+    required this.maxDiskBytes,
     required this.exifFastHits,
     required this.fullDecodeFallbacks,
     required this.estimatedBytesSaved,
   });
 
   final int memoryThumbCount;
-  final int memoryThumbBytes;
-  final int memoryOriginalCount;
-  final int memoryOriginalBytes;
+  final int memoryBytes;
+  final int diskThumbCount;
+  final int diskThumbBytes;
+  final int diskOriginalCount;
+  final int diskOriginalBytes;
+  final int maxDiskBytes;
   final int exifFastHits;
   final int fullDecodeFallbacks;
   final int estimatedBytesSaved;
 
-  int get totalMemoryBytes => memoryThumbBytes + memoryOriginalBytes;
+  int get totalDiskBytes => diskThumbBytes + diskOriginalBytes;
+
+  double get diskUsageRatio {
+    if (maxDiskBytes <= 0) return 0;
+    return (totalDiskBytes / maxDiskBytes).clamp(0.0, 1.0);
+  }
 
   double get exifFastHitRate {
     final total = exifFastHits + fullDecodeFallbacks;
@@ -55,7 +67,8 @@ class _InFlightThumbJob {
   final Set<ThumbnailRequestToken> subscribers = <ThumbnailRequestToken>{};
 
   bool get allCancelled =>
-      subscribers.isNotEmpty && subscribers.every((ThumbnailRequestToken t) => t.isCancelled);
+      subscribers.isNotEmpty &&
+      subscribers.every((ThumbnailRequestToken t) => t.isCancelled);
 }
 
 class _QueuedThumbTask {
@@ -70,58 +83,74 @@ class _QueuedThumbTask {
   final void Function() onCancelled;
 }
 
-/// 纯内存零落盘极速照片缓存与并发调度引擎：
-/// - 绝不把任何缩略图或原图写入手机磁盘存储（退出/释放即彻底清零）
-/// - 缩略图 L1 内存 LRU（默认 60MB / 300 张，同步 0 帧直出）
-/// - 原片会话级轻量内存 LRU（默认最多 2 张 / 48MB，退出大图页自动释放）
-/// - 多订阅者安全去重：旧瓦片销毁绝不会误杀新瓦片共享的进行中请求（杜绝无故灰块）
-/// - 原图查看器高优让路：进入大图立即暂停后台缩略图排队，把 100% 局域网带宽留给当前原图
+class _DiskCacheItem {
+  const _DiskCacheItem({
+    required this.file,
+    required this.size,
+    required this.modified,
+    required this.isOriginal,
+  });
+
+  final File file;
+  final int size;
+  final DateTime modified;
+  final bool isOriginal;
+}
+
+/// 极速照片二级缓存与并发调度引擎（本地磁盘总缓存严格上限 1 GB）：
+/// - L1：内存 LRU 缩略图缓存（默认 80MB / 400 张，同步 0 帧闪烁直出）
+/// - L2：本地磁盘缩略图与原片缓存（总容量硬上限 1 GB，超限按 LRU 自动淘汰，优先清理旧原片）
+/// - 多订阅者安全去重：旧瓦片销毁不会误杀新瓦片共享的进行中请求
+/// - 原图高优让路：进入大图查看器立即暂停后台缩略图排队，退出后自动恢复
 class PhotoCacheManager {
   PhotoCacheManager({
-    this.maxMemoryBytes = 60 * 1024 * 1024,
-    this.maxMemoryItems = 300,
-    this.maxOriginalMemoryBytes = 48 * 1024 * 1024,
-    this.maxOriginalMemoryItems = 2,
+    this.maxMemoryBytes = 80 * 1024 * 1024,
+    this.maxMemoryItems = 400,
+    this.maxDiskBytes = 1024 * 1024 * 1024, // 严格 1 GB 本地缓存总上限
     int maxConcurrency = 4,
-    Directory? overrideLegacyCacheRoot,
+    Directory? overrideCacheRoot,
+    this.enableDiskCache = true,
   })  : _maxConcurrency = maxConcurrency.clamp(2, 8),
-        _overrideLegacyCacheRoot = overrideLegacyCacheRoot;
+        _overrideCacheRoot = overrideCacheRoot;
 
   final int maxMemoryBytes;
   final int maxMemoryItems;
-  final int maxOriginalMemoryBytes;
-  final int maxOriginalMemoryItems;
-  final Directory? _overrideLegacyCacheRoot;
+  final int maxDiskBytes;
+  final Directory? _overrideCacheRoot;
+  final bool enableDiskCache;
 
   int _maxConcurrency;
   int _activeThumbJobs = 0;
   int _thumbPauseDepth = 0;
   final Queue<_QueuedThumbTask> _pendingThumbQueue = Queue<_QueuedThumbTask>();
 
-  // 缩略图纯内存 LRU
   final LinkedHashMap<String, Uint8List> _memoryThumbs = LinkedHashMap<String, Uint8List>();
-  int _currentThumbMemoryBytes = 0;
-
-  // 原图会话级纯内存 LRU（退出大图页即清空，绝不落盘）
-  final LinkedHashMap<String, Uint8List> _memoryOriginals = LinkedHashMap<String, Uint8List>();
-  int _currentOriginalMemoryBytes = 0;
+  int _currentMemoryBytes = 0;
 
   final Map<String, _InFlightThumbJob> _inFlightThumbs = <String, _InFlightThumbJob>{};
-  final Map<String, Future<Uint8List>> _inFlightOriginals = <String, Future<Uint8List>>{};
+  final Map<String, Future<File>> _inFlightOriginals = <String, Future<File>>{};
   final Map<String, PhotoExif> _memoryExif = <String, PhotoExif>{};
+
+  Directory? _thumbsDir;
+  Directory? _originalsDir;
+  bool _dirsReady = false;
+  bool _quotaRunning = false;
+  Timer? _quotaDebounceTimer;
 
   int _exifFastHits = 0;
   int _fullDecodeFallbacks = 0;
   int _estimatedBytesSaved = 0;
+  String? _lastThumbnailError;
 
   bool get isThumbnailsPaused => _thumbPauseDepth > 0;
+  String? get lastThumbnailError => _lastThumbnailError;
 
   void updateConcurrency(int maxConcurrency) {
     _maxConcurrency = maxConcurrency.clamp(2, 8);
     _drainQueue();
   }
 
-  /// 进入大图查看器时暂停后台缩略图拉取，将 100% 局域网带宽让给当前原图
+  /// 进入大图查看器时暂停后台缩略图拉取，将局域网带宽优先留给当前原图
   void pauseThumbnails() {
     _thumbPauseDepth++;
   }
@@ -136,17 +165,18 @@ class PhotoCacheManager {
     }
   }
 
-  /// 启动时清理历史版本可能遗留在手机临时目录的磁盘图片缓存，保证零磁盘残留
-  Future<void> purgeLegacyDiskCache() async {
-    try {
-      final root = _overrideLegacyCacheRoot ?? await getTemporaryDirectory();
-      final legacyDir = Directory('${root.path}${Platform.pathSeparator}photoview_cache');
-      if (await legacyDir.exists()) {
-        await legacyDir.delete(recursive: true);
-      }
-    } catch (_) {
-      // 单元测试或无权限环境静默忽略
-    }
+  Future<void> _ensureDirs() async {
+    if (_dirsReady) return;
+    final root = _overrideCacheRoot ?? await getTemporaryDirectory();
+    _thumbsDir = Directory(
+      '${root.path}${Platform.pathSeparator}photoview_cache${Platform.pathSeparator}thumbs',
+    );
+    _originalsDir = Directory(
+      '${root.path}${Platform.pathSeparator}photoview_cache${Platform.pathSeparator}originals',
+    );
+    await _thumbsDir!.create(recursive: true);
+    await _originalsDir!.create(recursive: true);
+    _dirsReady = true;
   }
 
   /// 生成唯一且包含文件大小与修改时间的稳定缓存键
@@ -160,21 +190,11 @@ class PhotoCacheManager {
     return sha256.convert(utf8.encode(raw)).toString().substring(0, 32);
   }
 
-  /// 缩略图内存同步命中查询（用于 build 阶段 0 帧直出）
+  /// L1 内存同步命中查询（用于 build 阶段 0 帧直出）
   Uint8List? getMemoryThumbnail(String key) {
     final hit = _memoryThumbs.remove(key);
     if (hit != null) {
       _memoryThumbs[key] = hit; // 刷新 LRU 热度
-    }
-    return hit;
-  }
-
-  /// 原图内存同步命中查询（用于大图翻页 0 帧直出）
-  Uint8List? getMemoryOriginal(SmbSource source, SmbEntry entry) {
-    final key = buildOriginalKey(source, entry);
-    final hit = _memoryOriginals.remove(key);
-    if (hit != null) {
-      _memoryOriginals[key] = hit;
     }
     return hit;
   }
@@ -199,7 +219,7 @@ class PhotoCacheManager {
     return fetched;
   }
 
-  /// 获取缩略图：纯内存 L1 -> SMB 原生 EXIF 头部切片 / 硬件降采样（零落盘）
+  /// 获取缩略图：L1 内存 -> L2 本地磁盘(<=1GB配额) -> SMB 原生 EXIF 头部切片 / 硬件降采样
   Future<Uint8List?> loadThumbnail({
     required SmbRepository repository,
     required SmbSource source,
@@ -210,13 +230,13 @@ class PhotoCacheManager {
   }) async {
     final key = buildThumbKey(source, entry, maxPixelSize);
 
-    // 1. 内存秒中
+    // 1. L1 内存秒中
     final memHit = getMemoryThumbnail(key);
     if (memHit != null) return memHit;
 
     final effectiveToken = token ?? ThumbnailRequestToken();
 
-    // 2. 多订阅者安全合并进行中的相同请求：注册当前 token，避免旧瓦片取消误杀新瓦片
+    // 2. 多订阅者安全合并进行中的相同请求
     final existingJob = _inFlightThumbs[key];
     if (existingJob != null) {
       existingJob.subscribers.add(effectiveToken);
@@ -235,6 +255,29 @@ class PhotoCacheManager {
           return;
         }
 
+        File? diskFile;
+        if (enableDiskCache) {
+          await _ensureDirs();
+          diskFile = File('${_thumbsDir!.path}${Platform.pathSeparator}$key.jpg');
+
+          // 3. L2 磁盘持久化命中
+          if (await diskFile.exists()) {
+            final diskBytes = await diskFile.readAsBytes();
+            if (diskBytes.isNotEmpty) {
+              _putMemoryThumbnail(key, diskBytes);
+              unawaited(diskFile.setLastModified(DateTime.now()).catchError((_) => diskFile!));
+              if (!completer.isCompleted) completer.complete(diskBytes);
+              return;
+            }
+          }
+        }
+
+        if (job.allCancelled) {
+          if (!completer.isCompleted) completer.complete(null);
+          return;
+        }
+
+        // 4. 远端 SMB 原生极速拉取
         final result = await repository.fetchThumbnail(
           source,
           entry: entry,
@@ -252,12 +295,18 @@ class PhotoCacheManager {
         }
 
         if (result.bytes.isNotEmpty) {
+          _lastThumbnailError = null;
           _putMemoryThumbnail(key, result.bytes);
+          if (diskFile != null) {
+            unawaited(_writeThumbAndScheduleQuota(diskFile, result.bytes));
+          }
           if (!completer.isCompleted) completer.complete(result.bytes);
         } else {
+          _lastThumbnailError = '缩略图返回空数据';
           if (!completer.isCompleted) completer.complete(null);
         }
-      } catch (_) {
+      } catch (e) {
+        _lastThumbnailError = e.toString();
         if (!completer.isCompleted) {
           completer.complete(null);
         }
@@ -279,32 +328,59 @@ class PhotoCacheManager {
     return completer.future;
   }
 
-  /// 零落盘极速读取原图原始字节至内存（走专属原图高速 SMB 通道，不写手机磁盘）
-  Future<Uint8List> loadOriginalBytes({
+  /// 检查某张原片是否已在本地原片缓存中（命中则大图秒开、保存相册 0 秒完成）
+  Future<File?> getCachedOriginalFile(SmbSource source, SmbEntry entry) async {
+    await _ensureDirs();
+    final file = _originalFileFor(source, entry);
+    if (await file.exists()) {
+      final len = await file.length();
+      if (len > 0) return file;
+    }
+    return null;
+  }
+
+  /// 拉取原片到本地缓存目录（走原生专属原图通道，落盘后自动执行 1 GB 配额 LRU 管控）
+  Future<File> loadOriginalFile({
     required SmbRepository repository,
     required SmbSource source,
     required SmbEntry entry,
     String? taskId,
   }) async {
+    await _ensureDirs();
     final key = buildOriginalKey(source, entry);
-    final memHit = getMemoryOriginal(source, entry);
-    if (memHit != null) return memHit;
+    final targetFile = _originalFileFor(source, entry);
+
+    if (await targetFile.exists() && await targetFile.length() > 0) {
+      unawaited(targetFile.setLastModified(DateTime.now()).catchError((_) => targetFile));
+      return targetFile;
+    }
 
     final existing = _inFlightOriginals[key];
     if (existing != null) return existing;
 
     final future = () async {
+      final tempPath = '${targetFile.path}.part';
       try {
-        final bytes = await repository.readOriginalBytes(
+        await repository.downloadOriginalToFile(
           source,
           entry: entry,
+          localFilePath: tempPath,
           taskId: taskId ?? key,
         );
-        if (bytes.isEmpty) {
-          throw StateError('原图数据为空');
+        final tempFile = File(tempPath);
+        if (await targetFile.exists()) {
+          await targetFile.delete();
         }
-        _putMemoryOriginal(key, bytes);
-        return bytes;
+        final finalFile = await tempFile.rename(targetFile.path);
+        // 原片写入后立即校验 1 GB 磁盘总配额
+        unawaited(enforceDiskQuota(keepPaths: <String>{finalFile.path}));
+        return finalFile;
+      } catch (e) {
+        final partial = File(tempPath);
+        if (await partial.exists()) {
+          unawaited(partial.delete().catchError((_) => partial));
+        }
+        rethrow;
       } finally {
         unawaited(_inFlightOriginals.remove(key));
       }
@@ -314,8 +390,8 @@ class PhotoCacheManager {
     return future;
   }
 
-  /// 仅在当前原图渲染完成后，低干扰预加载下一张原图到内存（零落盘、单张限量、绝不抢主图带宽）
-  void preloadNextOriginalInMemory({
+  /// 仅在当前原图渲染完成后，低干扰预加载下一张原片至本地 1 GB 缓存（绝不抢主图带宽）
+  void preloadNextOriginal({
     required SmbRepository repository,
     required SmbSource source,
     required List<SmbEntry> photos,
@@ -323,62 +399,151 @@ class PhotoCacheManager {
   }) {
     final nextIndex = currentIndex + 1;
     if (nextIndex < 0 || nextIndex >= photos.length) return;
-    // 若当前已有其他原图正在下载中，放弃预加载避免抢占原图专属通道
     if (_inFlightOriginals.isNotEmpty) return;
 
     final nextEntry = photos[nextIndex];
-    // 超大单图 (> 24MB) 不做自动预加载，节省内存与局域网流量
-    if (nextEntry.size > 24 * 1024 * 1024) return;
-    if (getMemoryOriginal(source, nextEntry) != null) return;
-
     unawaited(
-      loadOriginalBytes(
+      loadOriginalFile(
         repository: repository,
         source: source,
         entry: nextEntry,
         taskId: 'preload_${buildOriginalKey(source, nextEntry)}',
-      ).catchError((_) => Uint8List(0)),
+      ).catchError((_) => _originalFileFor(source, nextEntry)),
     );
   }
 
-  /// 计算当前纯内存缓存统计
-  CacheStats computeStats() {
+  /// 强制执行本地磁盘缓存总配额限制（严格不超过 maxDiskBytes，默认 1 GB）
+  /// 超限时按 LRU（最久未访问优先）淘汰至上限的 85%，优先淘汰占空间大的旧原片，再淘汰最旧缩略图
+  Future<void> enforceDiskQuota({Set<String> keepPaths = const <String>{}}) async {
+    if (!enableDiskCache || maxDiskBytes <= 0) return;
+    if (_quotaRunning) return;
+    _quotaRunning = true;
+    try {
+      await _ensureDirs();
+      final items = <_DiskCacheItem>[];
+      int totalBytes = 0;
+
+      Future<void> scanDir(Directory dir, {required bool isOriginal}) async {
+        if (!await dir.exists()) return;
+        await for (final entity in dir.list()) {
+          if (entity is! File) continue;
+          if (entity.path.endsWith('.part')) continue;
+          try {
+            final stat = await entity.stat();
+            totalBytes += stat.size;
+            items.add(
+              _DiskCacheItem(
+                file: entity,
+                size: stat.size,
+                modified: stat.modified,
+                isOriginal: isOriginal,
+              ),
+            );
+          } catch (_) {
+            // 忽略并发删除
+          }
+        }
+      }
+
+      await scanDir(_originalsDir!, isOriginal: true);
+      await scanDir(_thumbsDir!, isOriginal: false);
+
+      if (totalBytes <= maxDiskBytes) return;
+
+      final targetBytes = (maxDiskBytes * 0.85).round();
+
+      // 优先淘汰最久未访问的原片，再淘汰最久未访问的缩略图
+      items.sort((_DiskCacheItem a, _DiskCacheItem b) {
+        if (a.isOriginal != b.isOriginal) {
+          return a.isOriginal ? -1 : 1;
+        }
+        return a.modified.compareTo(b.modified);
+      });
+
+      for (final item in items) {
+        if (totalBytes <= targetBytes) break;
+        if (keepPaths.contains(item.file.path)) continue;
+        try {
+          await item.file.delete();
+          totalBytes -= item.size;
+        } catch (_) {
+          // 忽略删除竞态
+        }
+      }
+    } finally {
+      _quotaRunning = false;
+    }
+  }
+
+  /// 计算当前内存与磁盘缓存统计
+  Future<CacheStats> computeStats() async {
+    if (!enableDiskCache) {
+      return CacheStats(
+        memoryThumbCount: _memoryThumbs.length,
+        memoryBytes: _currentMemoryBytes,
+        diskThumbCount: 0,
+        diskThumbBytes: 0,
+        diskOriginalCount: 0,
+        diskOriginalBytes: 0,
+        maxDiskBytes: maxDiskBytes,
+        exifFastHits: _exifFastHits,
+        fullDecodeFallbacks: _fullDecodeFallbacks,
+        estimatedBytesSaved: _estimatedBytesSaved,
+      );
+    }
+    await _ensureDirs();
+    final thumbStat = await _measureDir(_thumbsDir!);
+    final origStat = await _measureDir(_originalsDir!);
     return CacheStats(
       memoryThumbCount: _memoryThumbs.length,
-      memoryThumbBytes: _currentThumbMemoryBytes,
-      memoryOriginalCount: _memoryOriginals.length,
-      memoryOriginalBytes: _currentOriginalMemoryBytes,
+      memoryBytes: _currentMemoryBytes,
+      diskThumbCount: thumbStat.$1,
+      diskThumbBytes: thumbStat.$2,
+      diskOriginalCount: origStat.$1,
+      diskOriginalBytes: origStat.$2,
+      maxDiskBytes: maxDiskBytes,
       exifFastHits: _exifFastHits,
       fullDecodeFallbacks: _fullDecodeFallbacks,
       estimatedBytesSaved: _estimatedBytesSaved,
     );
   }
 
-  /// 清空全部内存缓存（同时顺便清理可能存在的旧版本磁盘目录）
+  /// 清空全部缓存（内存 + 磁盘缩略图 + 原片缓存）
   Future<void> clearAllCaches() async {
     _memoryThumbs.clear();
-    _currentThumbMemoryBytes = 0;
-    clearOriginalMemoryCache();
+    _currentMemoryBytes = 0;
     _memoryExif.clear();
-    await purgeLegacyDiskCache();
+
+    if (enableDiskCache) {
+      await _ensureDirs();
+      await _clearDir(_thumbsDir!);
+      await _clearDir(_originalsDir!);
+    }
   }
 
-  /// 退出大图查看器或退后台时立即释放全部原图内存
-  void clearOriginalMemoryCache() {
-    _memoryOriginals.clear();
-    _currentOriginalMemoryBytes = 0;
+  /// 仅清理原片缓存（保留缩略图缓存让二次进文件夹依然秒开）
+  Future<void> clearOriginalCacheOnly() async {
+    if (!enableDiskCache) return;
+    await _ensureDirs();
+    await _clearDir(_originalsDir!);
   }
 
-  /// 收到系统低内存警告时立即释放原图并收缩缩略图内存
+  /// 收到系统低内存警告时收缩内存缩略图 LRU（不影响本地磁盘缓存）
   void handleMemoryPressure() {
-    clearOriginalMemoryCache();
     while (_memoryThumbs.length > 40) {
       final oldestKey = _memoryThumbs.keys.first;
       final removed = _memoryThumbs.remove(oldestKey);
       if (removed != null) {
-        _currentThumbMemoryBytes -= removed.lengthInBytes;
+        _currentMemoryBytes -= removed.lengthInBytes;
       }
     }
+  }
+
+  File _originalFileFor(SmbSource source, SmbEntry entry) {
+    final key = buildOriginalKey(source, entry);
+    final ext = MediaFormats.extractExtension(entry.name);
+    final suffix = ext.isEmpty ? 'img' : ext;
+    return File('${_originalsDir!.path}${Platform.pathSeparator}$key.$suffix');
   }
 
   void _enqueueThumbJob(
@@ -419,38 +584,52 @@ class PhotoCacheManager {
   void _putMemoryThumbnail(String key, Uint8List bytes) {
     final old = _memoryThumbs.remove(key);
     if (old != null) {
-      _currentThumbMemoryBytes -= old.lengthInBytes;
+      _currentMemoryBytes -= old.lengthInBytes;
     }
     _memoryThumbs[key] = bytes;
-    _currentThumbMemoryBytes += bytes.lengthInBytes;
+    _currentMemoryBytes += bytes.lengthInBytes;
 
-    while ((_currentThumbMemoryBytes > maxMemoryBytes ||
-            _memoryThumbs.length > maxMemoryItems) &&
+    while ((_currentMemoryBytes > maxMemoryBytes || _memoryThumbs.length > maxMemoryItems) &&
         _memoryThumbs.length > 1) {
       final oldestKey = _memoryThumbs.keys.first;
       final removed = _memoryThumbs.remove(oldestKey);
       if (removed != null) {
-        _currentThumbMemoryBytes -= removed.lengthInBytes;
+        _currentMemoryBytes -= removed.lengthInBytes;
       }
     }
   }
 
-  void _putMemoryOriginal(String key, Uint8List bytes) {
-    final old = _memoryOriginals.remove(key);
-    if (old != null) {
-      _currentOriginalMemoryBytes -= old.lengthInBytes;
+  Future<void> _writeThumbAndScheduleQuota(File file, Uint8List bytes) async {
+    try {
+      await file.writeAsBytes(bytes, flush: false);
+      _quotaDebounceTimer?.cancel();
+      _quotaDebounceTimer = Timer(const Duration(seconds: 2), () {
+        unawaited(enforceDiskQuota());
+      });
+    } catch (_) {
+      // 磁盘写缓存失败不影响展示
     }
-    _memoryOriginals[key] = bytes;
-    _currentOriginalMemoryBytes += bytes.lengthInBytes;
+  }
 
-    while ((_currentOriginalMemoryBytes > maxOriginalMemoryBytes ||
-            _memoryOriginals.length > maxOriginalMemoryItems) &&
-        _memoryOriginals.length > 1) {
-      final oldestKey = _memoryOriginals.keys.first;
-      final removed = _memoryOriginals.remove(oldestKey);
-      if (removed != null) {
-        _currentOriginalMemoryBytes -= removed.lengthInBytes;
+  Future<(int, int)> _measureDir(Directory dir) async {
+    int count = 0;
+    int bytes = 0;
+    if (!await dir.exists()) return (0, 0);
+    await for (final entity in dir.list()) {
+      if (entity is File && !entity.path.endsWith('.part')) {
+        count++;
+        bytes += await entity.length();
       }
+    }
+    return (count, bytes);
+  }
+
+  Future<void> _clearDir(Directory dir) async {
+    if (!await dir.exists()) return;
+    await for (final entity in dir.list()) {
+      try {
+        await entity.delete(recursive: true);
+      } catch (_) {}
     }
   }
 }

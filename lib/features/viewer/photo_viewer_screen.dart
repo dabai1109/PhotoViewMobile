@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -15,11 +16,10 @@ import '../../data/models/smb_source.dart';
 import 'widgets/exif_detail_sheet.dart';
 import 'widgets/interactive_photo_page.dart';
 
-/// 沉浸式纯内存原片大图查看器（零手机磁盘缓存）：
-/// - 进入即暂停后台缩略图排队，让当前原图 100% 独享专属 SMB 通道与 Wi-Fi 带宽
-/// - 严格先渲染当前原图，就绪后再低干扰预加载下一张至内存，杜绝预加载倒挂拖慢首图
-/// - 退出查看器立刻清空全部原图内存，绝不占用手机本地存储
-/// - 点击「保存原片」直接从内存无损写入系统相册（0 临时文件，完整保留 EXIF）
+/// 沉浸式原片大图查看器：
+/// - 进入即暂停后台缩略图排队，让当前原图独享原生专属通道与 Wi-Fi 带宽
+/// - 严格先加载当前原图，就绪后再低干扰预加载下 1 张至本地 1 GB 上限缓存
+/// - 按需拉取 EXIF 元数据 + 一键无损保存原片到系统相册
 class PhotoViewerScreen extends StatefulWidget {
   const PhotoViewerScreen({
     super.key,
@@ -51,8 +51,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   // 下拉关闭手势状态
   double _dragOffsetY = 0;
 
-  // 记录已就绪页（实际字节保存在 PhotoCacheManager 轻量内存 LRU 中）与加载进度
-  final Set<String> _readyPaths = <String>{};
+  // 缓存每页已就绪的原片与加载进度
+  final Map<String, File> _readyOriginals = <String, File>{};
   final Map<String, double?> _loadingProgress = <String, double?>{};
   final Map<String, Future<PhotoExif>> _exifFutures = <String, Future<PhotoExif>>{};
   Timer? _preloadTimer;
@@ -62,15 +62,13 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     super.initState();
     _currentIndex = widget.initialIndex.clamp(0, widget.photos.length - 1);
     _pageController = PageController(initialPage: _currentIndex);
-    // 立即暂停画廊缩略图排队，把全部网络带宽留给当前原图
+    // 立即暂停画廊缩略图排队，把全部带宽留给当前原图
     widget.deps.cacheManager.pauseThumbnails();
   }
 
   @override
   void dispose() {
     _preloadTimer?.cancel();
-    // 退出大图查看器立刻释放所有原图内存并恢复画廊缩略图加载
-    widget.deps.cacheManager.clearOriginalMemoryCache();
     widget.deps.cacheManager.resumeThumbnails();
     _pageController.dispose();
     super.dispose();
@@ -78,14 +76,14 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
   SmbEntry get _currentEntry => widget.photos[_currentIndex];
 
-  /// 仅在当前原图渲染完成后，延迟 180ms 低干扰预加载下一张至内存
+  /// 仅在当前原图渲染完成后，延迟 180ms 低干扰预加载下 1 张原片
   void _scheduleNextPreloadAfterCurrentReady(int readyIndex) {
     if (!widget.deps.sourceStore.settings.preloadAdjacentOriginals) return;
     if (readyIndex != _currentIndex) return;
     _preloadTimer?.cancel();
     _preloadTimer = Timer(const Duration(milliseconds: 180), () {
       if (!mounted || readyIndex != _currentIndex) return;
-      widget.deps.cacheManager.preloadNextOriginalInMemory(
+      widget.deps.cacheManager.preloadNextOriginal(
         repository: widget.deps.repositoryFor(widget.source),
         source: widget.source,
         photos: widget.photos,
@@ -113,16 +111,16 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
     try {
       final repo = widget.deps.repositoryFor(widget.source);
-      final Uint8List bytes = widget.deps.cacheManager.getMemoryOriginal(widget.source, entry) ??
-          await widget.deps.cacheManager.loadOriginalBytes(
+      final file = _readyOriginals[entry.path] ??
+          await widget.deps.cacheManager.loadOriginalFile(
             repository: repo,
             source: widget.source,
             entry: entry,
           );
+      _readyOriginals[entry.path] = file;
 
-      // 零临时文件直接从内存无损写入系统相册
-      await repo.saveOriginalBytesToGallery(
-        bytes: bytes,
+      await repo.saveOriginalToGallery(
+        localFilePath: file.path,
         fileName: entry.name,
         creationTimestampMs:
             entry.createdAtMs > 0 ? entry.createdAtMs : entry.modifiedAtMs,
@@ -160,8 +158,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final entry = _currentEntry;
-    final isOriginalReady = _readyPaths.contains(entry.path) ||
-        widget.deps.cacheManager.getMemoryOriginal(widget.source, entry) != null;
+    final isOriginalReady = _readyOriginals.containsKey(entry.path);
     final progress = _loadingProgress[entry.path];
 
     final dismissFraction = (_dragOffsetY.abs() / 240).clamp(0.0, 1.0);
@@ -212,9 +209,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                       _currentIndex = idx;
                       _currentZoomed = false;
                     });
-                    final item = widget.photos[idx];
-                    if (_readyPaths.contains(item.path) ||
-                        widget.deps.cacheManager.getMemoryOriginal(widget.source, item) != null) {
+                    if (_readyOriginals.containsKey(widget.photos[idx].path)) {
                       _scheduleNextPreloadAfterCurrentReady(idx);
                     }
                   },
@@ -233,9 +228,9 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                           setState(() => _currentZoomed = zoomed);
                         }
                       },
-                      onOriginalReady: (Uint8List _) {
+                      onOriginalReady: (File file) {
                         if (mounted) {
-                          setState(() => _readyPaths.add(item.path));
+                          setState(() => _readyOriginals[item.path] = file);
                           _scheduleNextPreloadAfterCurrentReady(index);
                         }
                       },
@@ -363,7 +358,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                   ),
                                   const SizedBox(width: 6),
                                   Text(
-                                    isOriginalReady ? '原片已就绪（零缓存）' : '专属通道高速直读中',
+                                    isOriginalReady ? '原片已就绪' : '专属通道高速加载中',
                                     style: const TextStyle(
                                       color: Colors.white,
                                       fontSize: 12.5,

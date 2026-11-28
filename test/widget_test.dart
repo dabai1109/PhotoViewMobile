@@ -18,7 +18,7 @@ void main() {
       sourceStore: store,
       nativeRepository: demoRepo,
       demoRepository: demoRepo,
-      cacheManager: PhotoCacheManager(),
+      cacheManager: PhotoCacheManager(enableDiskCache: false),
     );
     await deps.init();
 

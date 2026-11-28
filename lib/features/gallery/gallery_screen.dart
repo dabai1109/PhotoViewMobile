@@ -216,23 +216,20 @@ class _GalleryScreenState extends State<GalleryScreen> {
       }
 
       try {
-        // 若内存中刚好有原片直接无损写入相册；否则由原生层流式拉取写相册并立即删临时文件，零缓存残留
-        final memBytes = widget.deps.cacheManager.getMemoryOriginal(widget.source, entry);
-        if (memBytes != null) {
-          await repo.saveOriginalBytesToGallery(
-            bytes: memBytes,
-            fileName: entry.name,
-            creationTimestampMs:
-                entry.createdAtMs > 0 ? entry.createdAtMs : entry.modifiedAtMs,
-          );
-        } else {
-          await repo.saveRemoteOriginalToGallery(
-            widget.source,
-            entry: entry,
-            taskId: taskId,
-          );
-        }
+        // 优先复用 1 GB 本地原片缓存实现 0 秒直存，未命中则流式下载原片
+        final localFile = await widget.deps.cacheManager.loadOriginalFile(
+          repository: repo,
+          source: widget.source,
+          entry: entry,
+          taskId: taskId,
+        );
         if (_batchCancelRequested) break;
+        await repo.saveOriginalToGallery(
+          localFilePath: localFile.path,
+          fileName: entry.name,
+          creationTimestampMs:
+              entry.createdAtMs > 0 ? entry.createdAtMs : entry.modifiedAtMs,
+        );
         successCount++;
       } catch (_) {
         if (!_batchCancelRequested) {
@@ -267,7 +264,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
     } else if (failCount == 0) {
       ToastOverlay.show(
         context,
-        '已无损保存 $successCount 张原片至相册（零缓存残留）',
+        '已无损保存 $successCount 张原片至相册（保留 EXIF）',
         tone: ToastTone.success,
       );
     } else {

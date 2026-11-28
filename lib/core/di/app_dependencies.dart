@@ -37,8 +37,8 @@ class AppDependencies {
   Future<void> init() async {
     await sourceStore.init();
     cacheManager.updateConcurrency(sourceStore.settings.maxConcurrency);
-    // 后台静默清理旧版本可能残留在手机存储中的图片缓存目录，确保零磁盘占用
-    unawaited(cacheManager.purgeLegacyDiskCache());
+    // 启动后后台校验本地缓存总大小，确保严格不超过 1 GB 上限
+    unawaited(cacheManager.enforceDiskQuota());
   }
 
   SmbRepository repositoryFor(SmbSource source) {

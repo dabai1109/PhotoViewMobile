@@ -54,7 +54,6 @@ class _PhotoViewAppState extends State<PhotoViewApp> with WidgetsBindingObserver
     if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
       // 退到后台时 iOS/Android 会挂起或回收 TCP Socket，提前主动清理连接池防止切回时卡死等待超时
       unawaited(widget.deps.nativeRepository.disconnectAll());
-      widget.deps.cacheManager.clearOriginalMemoryCache();
     }
   }
 

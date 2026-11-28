@@ -9,7 +9,7 @@ import '../../core/theme/app_theme.dart';
 import '../../core/widgets/toast_overlay.dart';
 import '../../data/cache/photo_cache_manager.dart';
 
-/// 极速引擎调优、纯内存零落盘状态、主题切换与 Windows 共享配置指南
+/// 极速引擎调优、1 GB 上限本地缓存管理、主题切换与 Windows 共享配置指南
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
@@ -23,28 +23,38 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  late CacheStats _stats;
+  CacheStats? _stats;
   bool _clearing = false;
 
   @override
   void initState() {
     super.initState();
-    _stats = widget.deps.cacheManager.computeStats();
+    unawaited(_refreshStats());
   }
 
-  void _refreshStats() {
+  Future<void> _refreshStats() async {
+    final stats = await widget.deps.cacheManager.computeStats();
     if (mounted) {
-      setState(() => _stats = widget.deps.cacheManager.computeStats());
+      setState(() => _stats = stats);
     }
   }
 
-  Future<void> _clearMemoryCache() async {
+  Future<void> _clearAllCache() async {
     setState(() => _clearing = true);
     await widget.deps.cacheManager.clearAllCaches();
-    _refreshStats();
+    await _refreshStats();
     if (!mounted) return;
     setState(() => _clearing = false);
-    ToastOverlay.show(context, '已释放全部运行内存缓存（本地磁盘零占用）', tone: ToastTone.success);
+    ToastOverlay.show(context, '已清空全部缩略图与原片缓存', tone: ToastTone.success);
+  }
+
+  Future<void> _clearOriginalCache() async {
+    setState(() => _clearing = true);
+    await widget.deps.cacheManager.clearOriginalCacheOnly();
+    await _refreshStats();
+    if (!mounted) return;
+    setState(() => _clearing = false);
+    ToastOverlay.show(context, '已释放原片缓存（保留缩略图秒开缓存）', tone: ToastTone.success);
   }
 
   int _normalizeConcurrencyOption(int value) {
@@ -59,7 +69,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('引擎与零缓存设置'),
+        title: const Text('引擎与缓存设置'),
       ),
       body: AnimatedBuilder(
         animation: widget.deps.sourceStore,
@@ -71,8 +81,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           return ListView(
             padding: const EdgeInsets.fromLTRB(20, 10, 20, 36),
             children: <Widget>[
-              // 1. 纯内存零落盘状态面板
-              const _SettingsSectionTitle(title: '零落盘运行状态'),
+              // 1. 1 GB 上限本地缓存状态面板
+              const _SettingsSectionTitle(title: '本地缓存与流量节省（上限 1 GB）'),
               const SizedBox(height: 8),
               Container(
                 padding: const EdgeInsets.all(16),
@@ -83,59 +93,98 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 child: Column(
                   children: <Widget>[
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: palette.accentSoft,
-                        borderRadius: BorderRadius.circular(11),
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          Icon(CupertinoIcons.shield_lefthalf_fill,
-                              size: 16, color: palette.accent),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              '纯内存浏览模式：图片绝不缓存到手机本地存储，退出页面或关闭应用即自动释放',
-                              style: TextStyle(
-                                color: palette.textPrimary,
-                                fontSize: 12,
-                                height: 1.35,
-                              ),
-                            ),
+                    Row(
+                      children: <Widget>[
+                        Text(
+                          '本地已用容量',
+                          style: TextStyle(
+                            color: palette.textSecondary,
+                            fontSize: 12,
                           ),
-                        ],
+                        ),
+                        const Spacer(),
+                        Text(
+                          stats == null
+                              ? '计算中...'
+                              : '${MediaFormats.formatBytes(stats.totalDiskBytes)} / ${MediaFormats.formatBytes(stats.maxDiskBytes)}',
+                          style: AppTheme.tabularDigits.copyWith(
+                            color: palette.textPrimary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(999),
+                      child: LinearProgressIndicator(
+                        value: stats?.diskUsageRatio ?? 0,
+                        minHeight: 5,
+                        backgroundColor: palette.surfaceElevated,
+                        valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        '超出 1 GB 时按最久未访问自动清理旧缓存，优先释放原片',
+                        style: TextStyle(
+                          color: palette.textTertiary,
+                          fontSize: 11,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 14),
                     Row(
                       children: <Widget>[
                         _StatCell(
-                          label: '缩略图内存',
-                          value: MediaFormats.formatBytes(stats.memoryThumbBytes),
-                          sub: '${stats.memoryThumbCount} 张',
+                          label: '缩略图缓存',
+                          value: stats == null
+                              ? '—'
+                              : MediaFormats.formatBytes(stats.diskThumbBytes),
+                          sub: stats == null ? '' : '${stats.diskThumbCount} 张',
                         ),
-                        const _StatCell(
-                          label: '手机磁盘缓存',
-                          value: '0 B',
-                          sub: '永不落盘',
+                        _StatCell(
+                          label: '原片缓存',
+                          value: stats == null
+                              ? '—'
+                              : MediaFormats.formatBytes(stats.diskOriginalBytes),
+                          sub: stats == null ? '' : '${stats.diskOriginalCount} 张',
                         ),
                         _StatCell(
                           label: 'EXIF 切片省流',
-                          value: MediaFormats.formatBytes(stats.estimatedBytesSaved),
-                          sub: '命中 ${(stats.exifFastHitRate * 100).toStringAsFixed(0)}%',
+                          value: stats == null
+                              ? '—'
+                              : MediaFormats.formatBytes(stats.estimatedBytesSaved),
+                          sub: stats == null
+                              ? ''
+                              : '命中 ${(stats.exifFastHitRate * 100).toStringAsFixed(0)}%',
                           accent: true,
                         ),
                       ],
                     ),
                     const SizedBox(height: 14),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: _clearing ? null : _clearMemoryCache,
-                        icon: const Icon(CupertinoIcons.trash, size: 15),
-                        label: const Text('释放当前内存缓存'),
-                      ),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: _clearing ? null : _clearOriginalCache,
+                            child: const Text('仅清原片缓存'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: _clearing ? null : _clearAllCache,
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: palette.danger,
+                            ),
+                            child: const Text('清空全部缓存'),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -168,8 +217,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     const Divider(indent: 16),
                     _SwitchRow(
-                      title: '大图下一张内存预取',
-                      subtitle: '当前原片就绪后仅在内存中预取下 1 张，不写手机存储、离开即清空',
+                      title: '大图下一张原片自动预加载',
+                      subtitle: '当前原片就绪后后台预取下 1 张，不抢主图带宽、受 1 GB 配额管控',
                       value: settings.preloadAdjacentOriginals,
                       onChanged: (bool val) {
                         unawaited(

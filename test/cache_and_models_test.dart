@@ -84,7 +84,7 @@ void main() {
     });
   });
 
-  group('PhotoCacheManager 纯内存零落盘与调度测试', () {
+  group('PhotoCacheManager 二级缓存与 1 GB 配额上限测试', () {
     late Directory tempRoot;
     late PhotoCacheManager cacheManager;
     late DemoSmbRepository demoRepo;
@@ -93,7 +93,7 @@ void main() {
     setUp(() async {
       tempRoot = await Directory.systemTemp.createTemp('photoview_test_');
       cacheManager = PhotoCacheManager(
-        overrideLegacyCacheRoot: tempRoot,
+        overrideCacheRoot: tempRoot,
         maxMemoryItems: 10,
       );
       demoRepo = DemoSmbRepository();
@@ -106,7 +106,9 @@ void main() {
       }
     });
 
-    test('缩略图与原图仅存内存不落盘，并正确统计省流与清理', () async {
+    test('默认本地总缓存配额为 1 GB，首次拉取写入 L1/L2 缓存并统计省流', () async {
+      expect(cacheManager.maxDiskBytes, equals(1024 * 1024 * 1024));
+
       final entries = await demoRepo.listDirectory(demoSource);
       final firstPhoto = entries.firstWhere((e) => !e.isDirectory);
 
@@ -121,44 +123,52 @@ void main() {
       expect(bytes, isNotNull);
       expect(bytes!.length, greaterThan(54));
 
-      // 确认未向磁盘创建任何缓存文件
-      final diskFiles = await tempRoot.list(recursive: true).toList();
-      expect(diskFiles, isEmpty);
-
       final key = cacheManager.buildThumbKey(demoSource, firstPhoto, 420);
       expect(cacheManager.getMemoryThumbnail(key), isNotNull);
 
-      final origBytes = await cacheManager.loadOriginalBytes(
+      final file = await cacheManager.loadOriginalFile(
         repository: demoRepo,
         source: demoSource,
         entry: firstPhoto,
       );
-      expect(origBytes.length, greaterThan(54));
-      expect(cacheManager.getMemoryOriginal(demoSource, firstPhoto), isNotNull);
+      expect(await file.exists(), isTrue);
 
-      final stats = cacheManager.computeStats();
+      final cached = await cacheManager.getCachedOriginalFile(demoSource, firstPhoto);
+      expect(cached?.path, equals(file.path));
+
+      final stats = await cacheManager.computeStats();
       expect(stats.memoryThumbCount, equals(1));
-      expect(stats.memoryOriginalCount, equals(1));
+      expect(stats.diskOriginalCount, equals(1));
       expect(stats.exifFastHits + stats.fullDecodeFallbacks, equals(1));
 
-      cacheManager.clearOriginalMemoryCache();
-      expect(cacheManager.getMemoryOriginal(demoSource, firstPhoto), isNull);
-
       await cacheManager.clearAllCaches();
-      final afterClear = cacheManager.computeStats();
-      expect(afterClear.totalMemoryBytes, equals(0));
+      final afterClear = await cacheManager.computeStats();
+      expect(afterClear.totalDiskBytes, equals(0));
       expect(afterClear.memoryThumbCount, equals(0));
     });
 
-    test('启动清理老版本遗留的磁盘图片缓存目录', () async {
-      final legacyDir = Directory('${tempRoot.path}${Platform.pathSeparator}photoview_cache');
-      await legacyDir.create(recursive: true);
-      final staleFile = File('${legacyDir.path}${Platform.pathSeparator}old.jpg');
-      await staleFile.writeAsBytes(<int>[1, 2, 3, 4]);
-      expect(await staleFile.exists(), isTrue);
+    test('超出本地缓存总配额上限时按 LRU 自动淘汰旧原片', () async {
+      final tinyQuotaCache = PhotoCacheManager(
+        overrideCacheRoot: tempRoot,
+        maxDiskBytes: 600 * 1024, // 600 KB 模拟测试配额（单张合成原图约 518 KB）
+      );
 
-      await cacheManager.purgeLegacyDiskCache();
-      expect(await legacyDir.exists(), isFalse);
+      final entries = await demoRepo.listDirectory(demoSource);
+      final photos = entries.where((e) => !e.isDirectory).take(3).toList();
+      expect(photos.length, equals(3));
+
+      for (final p in photos) {
+        await tinyQuotaCache.loadOriginalFile(
+          repository: demoRepo,
+          source: demoSource,
+          entry: p,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+
+      await tinyQuotaCache.enforceDiskQuota();
+      final stats = await tinyQuotaCache.computeStats();
+      expect(stats.totalDiskBytes, lessThanOrEqualTo(tinyQuotaCache.maxDiskBytes));
     });
 
     test('多订阅者并发请求同一缩略图时，单个旧订阅者取消不误杀其余订阅者', () async {
@@ -186,7 +196,6 @@ void main() {
         token: tokenB,
       );
 
-      // 模拟旧瓦片滚出视口被销毁，但新瓦片仍在等待
       tokenA.cancel();
       cacheManager.resumeThumbnails();
 

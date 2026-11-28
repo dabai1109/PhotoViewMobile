@@ -11,9 +11,9 @@ import '../../../data/models/smb_entry.dart';
 import '../../../data/models/smb_source.dart';
 
 /// 极速缩略图网格瓦片：
-/// - 纯内存命中同步直出（0 帧闪烁）
+/// - L1 内存命中同步直出（0 帧闪烁）
 /// - 滚出视口立即取消排队中的 SMB 请求
-/// - 加载或解码失败自动静默重试 1 次，仍失败时提供清晰的轻触重试状态，杜绝无声灰块
+/// - 加载失败自动静默回退全量解码重试 1 次；点击卡片始终可直接打开原图，绝不锁死浏览
 class SmbThumbnailTile extends StatefulWidget {
   const SmbThumbnailTile({
     super.key,
@@ -87,7 +87,6 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
       settings.thumbnailMaxPixel,
     );
 
-    // 内存同步命中：首帧直出，无任何异步延迟
     if (!forceFullDecode) {
       final memHit = widget.deps.cacheManager.getMemoryThumbnail(key);
       if (memHit != null) {
@@ -153,7 +152,8 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
     final badge = widget.entry.badgeLabel;
 
     return GestureDetector(
-      onTap: _failed && !widget.selectionMode ? _manualRetry : widget.onTap,
+      // 点击缩略图始终允许直接打开大图查看器，绝不因缩略图偶发失败阻断看图
+      onTap: widget.onTap,
       onLongPress: widget.onLongPress,
       child: AnimatedScale(
         scale: widget.selected ? 0.92 : 1.0,
@@ -252,16 +252,28 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           Icon(
-            CupertinoIcons.refresh,
-            size: 18,
-            color: palette.textTertiary.withValues(alpha: 0.8),
+            CupertinoIcons.photo,
+            size: 20,
+            color: palette.textTertiary.withValues(alpha: 0.65),
           ),
-          const SizedBox(height: 3),
-          Text(
-            '重试',
-            style: TextStyle(
-              color: palette.textTertiary.withValues(alpha: 0.8),
-              fontSize: 10,
+          const SizedBox(height: 6),
+          GestureDetector(
+            onTap: widget.selectionMode ? widget.onTap : _manualRetry,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: palette.surfaceElevated.withValues(alpha: 0.9),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: palette.hairline),
+              ),
+              child: Text(
+                '重试',
+                style: TextStyle(
+                  color: palette.textSecondary,
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
             ),
           ),
         ],
