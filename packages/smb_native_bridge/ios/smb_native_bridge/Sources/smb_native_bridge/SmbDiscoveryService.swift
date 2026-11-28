@@ -4,8 +4,10 @@ import Darwin
 
 /// 局域网 SMB 主机双引擎发现服务：
 /// 1) Bonjour (_smb._tcp) 发现 macOS / NAS / 开启 mDNS 的主机
-/// 2) 本机 Wi-Fi 同网段 TCP 445 端口并发快速探测（精准发现默认未广播 mDNS 的 Windows 10/11 共享主机）
-final class SmbDiscoveryService {
+/// 2) 独立后台 GCD 线程 + POSIX poll() 多路复用扫描同网段 TCP 445 端口
+///    - 绝不在 Swift Concurrency 协作线程池里执行同步阻塞调用，彻底根治线程池饥饿与二次启动 30 秒假死
+///    - 绝不执行同步阻塞的反向 DNS (getnameinfo NI_NAMEREQD)，避免无 PTR 记录时单主机卡死 5~15 秒
+final class SmbDiscoveryService: Sendable {
     struct DiscoveredHost: Sendable {
         let host: String
         let displayName: String
@@ -23,9 +25,9 @@ final class SmbDiscoveryService {
     }
 
     func discover(timeoutMs: Int) async -> [DiscoveredHost] {
-        let clampedMs = max(1000, min(6000, timeoutMs))
+        let clampedMs = max(1000, min(4000, timeoutMs))
 
-        async let bonjourHosts = discoverViaBonjour(timeoutMs: clampedMs)
+        async let bonjourHosts = discoverViaBonjour(timeoutMs: min(clampedMs, 2200))
         async let lanScanHosts = discoverViaSubnetPort445(timeoutMs: clampedMs)
 
         let combined = await bonjourHosts + lanScanHosts
@@ -87,7 +89,7 @@ final class SmbDiscoveryService {
 
     private func discoverViaBonjour(timeoutMs: Int) async -> [DiscoveredHost] {
         await withCheckedContinuation { continuation in
-            let queue = DispatchQueue(label: "com.photoview.smb.bonjour")
+            let queue = DispatchQueue(label: "com.photoview.smb.bonjour", qos: .utility)
             let descriptor = NWBrowser.Descriptor.bonjour(type: "_smb._tcp", domain: "local.")
             let parameters = NWParameters()
             parameters.includePeerToPeer = true
@@ -140,7 +142,7 @@ final class SmbDiscoveryService {
 
     private func resolveEndpointIPv4(endpoint: NWEndpoint) async -> String? {
         await withCheckedContinuation { continuation in
-            let queue = DispatchQueue(label: "com.photoview.smb.resolve")
+            let queue = DispatchQueue(label: "com.photoview.smb.resolve", qos: .utility)
             let conn = NWConnection(to: endpoint, using: .tcp)
             let once = OnceFlag()
 
@@ -168,13 +170,13 @@ final class SmbDiscoveryService {
             }
 
             conn.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + .milliseconds(600)) {
+            queue.asyncAfter(deadline: .now() + .milliseconds(450)) {
                 finish(nil)
             }
         }
     }
 
-    // MARK: - 引擎 2：同网段 TCP 445 并发探测（专攻 Windows 共享文件夹）
+    // MARK: - 引擎 2：独立后台线程 POSIX poll() 批量多路复用探测同网段 445 端口
 
     private func discoverViaSubnetPort445(timeoutMs: Int) async -> [DiscoveredHost] {
         guard let (localIP, prefix) = detectWifiIPv4Subnet() else {
@@ -185,43 +187,134 @@ final class SmbDiscoveryService {
             .map { "\(prefix).\($0)" }
             .filter { $0 != localIP }
 
-        let probeTimeoutMs = min(450, max(200, timeoutMs / 4))
-        let maxConcurrency = 48
-        var discovered: [DiscoveredHost] = []
-
-        await withTaskGroup(of: DiscoveredHost?.self) { group in
-            var nextIndex = 0
-
-            func enqueueNext() {
-                guard nextIndex < candidates.count else { return }
-                let ip = candidates[nextIndex]
-                nextIndex += 1
-                group.addTask {
-                    let reachable = Self.probeTcpPort(host: ip, port: 445, timeoutMs: probeTimeoutMs)
-                    guard reachable else { return nil }
-                    let hostName = Self.reverseLookupHostname(ip: ip) ?? ip
-                    return DiscoveredHost(
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let reachableIPs = Self.probeSubnetBatch(
+                    ips: candidates,
+                    port: 445,
+                    totalTimeoutMs: timeoutMs
+                )
+                let hosts = reachableIPs.map { ip in
+                    DiscoveredHost(
                         host: ip,
-                        displayName: hostName,
+                        displayName: ip,
                         port: 445,
                         source: "lan_scan"
                     )
                 }
+                continuation.resume(returning: hosts)
+            }
+        }
+    }
+
+    /// 单线程 POSIX poll() 批量非阻塞探测（每批 64 个 socket，总耗时严格控制在 1.2s 内，绝不阻塞协作线程池）
+    private static func probeSubnetBatch(
+        ips: [String],
+        port: UInt16,
+        totalTimeoutMs: Int
+    ) -> [String] {
+        var reachable: [String] = []
+        let batchSize = 64
+        let perBatchTimeoutMs = 300
+        let deadline = CFAbsoluteTimeGetCurrent() + Double(totalTimeoutMs) / 1000.0
+
+        var startIdx = 0
+        while startIdx < ips.count {
+            let remainingMs = Int((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
+            if remainingMs <= 30 {
+                break
             }
 
-            for _ in 0..<min(maxConcurrency, candidates.count) {
-                enqueueNext()
-            }
+            let endIdx = min(startIdx + batchSize, ips.count)
+            let batch = Array(ips[startIdx..<endIdx])
+            startIdx = endIdx
 
-            for await result in group {
-                if let host = result {
-                    discovered.append(host)
+            var pendingFds: [pollfd] = []
+            var pendingIps: [String] = []
+            pendingFds.reserveCapacity(batch.count)
+            pendingIps.reserveCapacity(batch.count)
+
+            for ip in batch {
+                let sock = socket(AF_INET, SOCK_STREAM, 0)
+                if sock < 0 { continue }
+
+                var noSigPipe: Int32 = 1
+                setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+                let flags = fcntl(sock, F_GETFL, 0)
+                _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = port.bigEndian
+                guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
+                    close(sock)
+                    continue
                 }
-                enqueueNext()
+
+                let res = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                if res == 0 {
+                    reachable.append(ip)
+                    close(sock)
+                } else if errno == EINPROGRESS {
+                    pendingFds.append(pollfd(fd: sock, events: Int16(POLLOUT), revents: 0))
+                    pendingIps.append(ip)
+                } else {
+                    close(sock)
+                }
+            }
+
+            defer {
+                for item in pendingFds where item.fd >= 0 {
+                    close(item.fd)
+                }
+            }
+
+            if pendingFds.isEmpty { continue }
+
+            let batchDeadline = min(
+                deadline,
+                CFAbsoluteTimeGetCurrent() + Double(min(perBatchTimeoutMs, remainingMs)) / 1000.0
+            )
+            var activeCount = pendingFds.count
+
+            while activeCount > 0 {
+                let waitMs = Int32((batchDeadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
+                if waitMs <= 0 { break }
+
+                let ready = pendingFds.withUnsafeMutableBufferPointer { buf in
+                    poll(buf.baseAddress, nfds_t(buf.count), waitMs)
+                }
+                if ready <= 0 { break }
+
+                for i in 0..<pendingFds.count {
+                    let fd = pendingFds[i].fd
+                    if fd < 0 { continue }
+                    let revents = pendingFds[i].revents
+                    if revents == 0 { continue }
+
+                    if (revents & Int16(POLLOUT)) != 0 {
+                        var soError: Int32 = 0
+                        var len = socklen_t(MemoryLayout<Int32>.size)
+                        if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 && soError == 0 {
+                            reachable.append(pendingIps[i])
+                        }
+                    }
+                    close(fd)
+                    pendingFds[i].fd = -1
+                    pendingFds[i].events = 0
+                    pendingFds[i].revents = 0
+                    activeCount -= 1
+                }
             }
         }
 
-        return discovered
+        return reachable
     }
 
     /// 获取本机 Wi-Fi (en0) 的 IPv4 地址及前 3 段前缀
@@ -261,71 +354,5 @@ final class SmbDiscoveryService {
             ptr = interface.ifa_next
         }
         return nil
-    }
-
-    /// 轻量非阻塞 TCP 445 端口探测
-    private static func probeTcpPort(host: String, port: UInt16, timeoutMs: Int) -> Bool {
-        let sock = socket(AF_INET, SOCK_STREAM, 0)
-        guard sock >= 0 else { return false }
-        defer { close(sock) }
-
-        let flags = fcntl(sock, F_GETFL, 0)
-        _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
-            return false
-        }
-
-        let connectResult = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if connectResult == 0 {
-            return true
-        }
-        guard errno == EINPROGRESS else {
-            return false
-        }
-
-        var pollFd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
-        let pollRes = poll(&pollFd, 1, Int32(timeoutMs))
-        guard pollRes > 0, (pollFd.revents & Int16(POLLOUT)) != 0 else {
-            return false
-        }
-
-        var soError: Int32 = 0
-        var len = socklen_t(MemoryLayout<Int32>.size)
-        getsockopt(sock, SOL_SOCKET, SO_ERROR, &soError, &len)
-        return soError == 0
-    }
-
-    private static func reverseLookupHostname(ip: String) -> String? {
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else { return nil }
-
-        var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        let res = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getnameinfo(
-                    $0,
-                    socklen_t(MemoryLayout<sockaddr_in>.size),
-                    &hostBuffer,
-                    socklen_t(hostBuffer.count),
-                    nil,
-                    0,
-                    NI_NAMEREQD
-                )
-            }
-        }
-        guard res == 0 else { return nil }
-        let raw = String(cString: hostBuffer)
-        return raw.hasSuffix(".local") ? String(raw.dropLast(6)) : raw
     }
 }

@@ -14,7 +14,10 @@ import '../viewer/photo_viewer_screen.dart';
 import 'widgets/batch_save_bar.dart';
 import 'widgets/smb_thumbnail_tile.dart';
 
-/// 极速画廊与多级 Windows 共享目录浏览页
+/// 极速画廊与多级 Windows 共享目录浏览页：
+/// - 文件夹采用多列卡片网格直接平铺（纯目录全展开、混排可一键展开），告别费力的单行横向滑动
+/// - 内置目录快速搜索弹窗，几十上百个文件夹一秒定位直达
+/// - 批量保存直走原生零残留通道，不在手机本地留存任何缓存图片
 class GalleryScreen extends StatefulWidget {
   const GalleryScreen({
     super.key,
@@ -32,6 +35,10 @@ class GalleryScreen extends StatefulWidget {
 }
 
 class _GalleryScreenState extends State<GalleryScreen> {
+  static const int _collapsedFolderLimit = 6;
+
+  final ScrollController _scrollController = ScrollController();
+
   late String _currentPath;
   bool _loading = true;
   String? _error;
@@ -39,6 +46,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
   List<SmbEntry> _folders = const <SmbEntry>[];
   List<SmbEntry> _rawPhotos = const <SmbEntry>[];
   List<SmbEntry> _visiblePhotos = const <SmbEntry>[];
+  bool _foldersExpanded = false;
 
   GallerySortMode _sortMode = GallerySortMode.dateDesc;
   PhotoFormatFilter _formatFilter = PhotoFormatFilter.all;
@@ -67,6 +75,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   @override
   void dispose() {
+    _scrollController.dispose();
     unawaited(_progressSub?.cancel());
     super.dispose();
   }
@@ -102,6 +111,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
         _rawPhotos = photos;
         _loading = false;
         _error = null;
+        _foldersExpanded = false;
         _selectedPaths.clear();
         _selectionMode = false;
         _applySortAndFilter();
@@ -125,7 +135,13 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   void _navigateToPath(String nextPath) {
     if (nextPath == _currentPath) return;
-    setState(() => _currentPath = nextPath);
+    setState(() {
+      _currentPath = nextPath;
+      _foldersExpanded = false;
+    });
+    if (_scrollController.hasClients) {
+      _scrollController.jumpTo(0);
+    }
     unawaited(_loadDirectory());
   }
 
@@ -200,20 +216,23 @@ class _GalleryScreenState extends State<GalleryScreen> {
       }
 
       try {
-        // 若本地原片缓存已命中则 0 秒直存，未命中则流式下载原片
-        final localFile = await widget.deps.cacheManager.loadOriginalFile(
-          repository: repo,
-          source: widget.source,
-          entry: entry,
-          taskId: taskId,
-        );
+        // 若内存中刚好有原片直接无损写入相册；否则由原生层流式拉取写相册并立即删临时文件，零缓存残留
+        final memBytes = widget.deps.cacheManager.getMemoryOriginal(widget.source, entry);
+        if (memBytes != null) {
+          await repo.saveOriginalBytesToGallery(
+            bytes: memBytes,
+            fileName: entry.name,
+            creationTimestampMs:
+                entry.createdAtMs > 0 ? entry.createdAtMs : entry.modifiedAtMs,
+          );
+        } else {
+          await repo.saveRemoteOriginalToGallery(
+            widget.source,
+            entry: entry,
+            taskId: taskId,
+          );
+        }
         if (_batchCancelRequested) break;
-        await repo.saveOriginalToGallery(
-          localFilePath: localFile.path,
-          fileName: entry.name,
-          creationTimestampMs:
-              entry.createdAtMs > 0 ? entry.createdAtMs : entry.modifiedAtMs,
-        );
         successCount++;
       } catch (_) {
         if (!_batchCancelRequested) {
@@ -248,7 +267,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
     } else if (failCount == 0) {
       ToastOverlay.show(
         context,
-        '已无损保存 $successCount 张原片至相册（保留 EXIF）',
+        '已无损保存 $successCount 张原片至相册（零缓存残留）',
         tone: ToastTone.success,
       );
     } else {
@@ -273,8 +292,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
       Navigator.of(context).push(
         PageRouteBuilder<void>(
           opaque: false,
-          transitionDuration: const Duration(milliseconds: 260),
-          reverseTransitionDuration: const Duration(milliseconds: 220),
+          transitionDuration: const Duration(milliseconds: 240),
+          reverseTransitionDuration: const Duration(milliseconds: 200),
           pageBuilder: (
             BuildContext context,
             Animation<double> animation,
@@ -297,6 +316,23 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   String _heroTagFor(SmbEntry entry) => 'photo_${widget.source.id}_${entry.path}';
+
+  /// 底部快速目录选择器（带关键词实时筛选，解决多文件夹查找痛点）
+  Future<void> _showFolderPickerSheet() async {
+    if (_folders.isEmpty) return;
+    final selectedPath = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext ctx) => _FolderSearchSheet(
+        title: _pathSegments.isEmpty ? widget.source.shareName : _pathSegments.last,
+        folders: _folders,
+      ),
+    );
+    if (selectedPath != null && mounted) {
+      _navigateToPath(selectedPath);
+    }
+  }
 
   Future<void> _showSortAndFilterSheet() async {
     final palette = AppPalette.of(context);
@@ -416,8 +452,24 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: widget.deps.sourceStore,
+      builder: (BuildContext context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     final palette = AppPalette.of(context);
     final columns = widget.deps.sourceStore.settings.gridColumns;
+    final screenWidth = MediaQuery.of(context).size.width;
+    final folderColumns = screenWidth >= 600 ? 3 : 2;
+    final isFolderOnlyDir = _folders.isNotEmpty && _rawPhotos.isEmpty;
+    final bool canCollapseFolders =
+        !isFolderOnlyDir && _folders.length > _collapsedFolderLimit;
+    final List<SmbEntry> displayedFolders =
+        (isFolderOnlyDir || _foldersExpanded || !canCollapseFolders)
+            ? _folders
+            : _folders.take(_collapsedFolderLimit).toList(growable: false);
 
     return PopScope(
       canPop: _currentPath.isEmpty && !_selectionMode,
@@ -479,41 +531,52 @@ class _GalleryScreenState extends State<GalleryScreen> {
           ),
           actions: <Widget>[
             if (!_selectionMode) ...<Widget>[
-              IconButton(
-                tooltip: '切换网格列数',
-                onPressed: _cycleGridColumns,
-                icon: Icon(
-                  columns == 3
-                      ? CupertinoIcons.square_grid_3x2
-                      : CupertinoIcons.square_grid_4x3_fill,
-                  size: 19,
-                  color: palette.textSecondary,
+              if (_folders.length > 3)
+                IconButton(
+                  tooltip: '搜索并跳转文件夹',
+                  onPressed: _showFolderPickerSheet,
+                  icon: Icon(
+                    CupertinoIcons.folder_open,
+                    size: 19,
+                    color: palette.accent,
+                  ),
                 ),
-              ),
-              IconButton(
-                tooltip: '排序与格式筛选',
-                onPressed: _showSortAndFilterSheet,
-                icon: Icon(
-                  CupertinoIcons.arrow_up_arrow_down,
-                  size: 19,
-                  color: _formatFilter != PhotoFormatFilter.all
-                      ? palette.accent
-                      : palette.textSecondary,
+              if (_visiblePhotos.isNotEmpty) ...<Widget>[
+                IconButton(
+                  tooltip: '切换网格列数',
+                  onPressed: _cycleGridColumns,
+                  icon: Icon(
+                    columns == 3
+                        ? CupertinoIcons.square_grid_3x2
+                        : CupertinoIcons.square_grid_4x3_fill,
+                    size: 19,
+                    color: palette.textSecondary,
+                  ),
                 ),
-              ),
+                IconButton(
+                  tooltip: '排序与格式筛选',
+                  onPressed: _showSortAndFilterSheet,
+                  icon: Icon(
+                    CupertinoIcons.arrow_up_arrow_down,
+                    size: 19,
+                    color: _formatFilter != PhotoFormatFilter.all
+                        ? palette.accent
+                        : palette.textSecondary,
+                  ),
+                ),
+              ],
             ],
-            TextButton(
-              onPressed: _visiblePhotos.isEmpty || _batchSaving
-                  ? null
-                  : () => _toggleSelectionMode(),
-              child: Text(
-                _selectionMode ? '完成' : '选择',
-                style: TextStyle(
-                  color: palette.accent,
-                  fontWeight: FontWeight.w600,
+            if (_visiblePhotos.isNotEmpty)
+              TextButton(
+                onPressed: _batchSaving ? null : () => _toggleSelectionMode(),
+                child: Text(
+                  _selectionMode ? '完成' : '选择',
+                  style: TextStyle(
+                    color: palette.accent,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-            ),
             const SizedBox(width: 4),
           ],
         ),
@@ -523,6 +586,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
               color: palette.accent,
               onRefresh: () => _loadDirectory(silent: true),
               child: CustomScrollView(
+                controller: _scrollController,
                 cacheExtent: 680,
                 physics: const BouncingScrollPhysics(
                   parent: AlwaysScrollableScrollPhysics(),
@@ -557,32 +621,126 @@ class _GalleryScreenState extends State<GalleryScreen> {
                       ),
                     )
                   else ...<Widget>[
-                    // 子文件夹紧凑卡片区
-                    if (_folders.isNotEmpty)
+                    // 多列平铺文件夹卡片网格（无需横向滑动，一眼总览全部目录）
+                    if (_folders.isNotEmpty) ...<Widget>[
                       SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
+                        padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
                         sliver: SliverToBoxAdapter(
-                          child: SizedBox(
-                            height: 54,
-                            child: ListView.separated(
-                              scrollDirection: Axis.horizontal,
-                              itemCount: _folders.length,
-                              separatorBuilder: (BuildContext context, int index) =>
-                                  const SizedBox(width: 8),
-                              itemBuilder: (BuildContext _, int index) {
-                                final folder = _folders[index];
-                                return _FolderChip(
-                                  name: folder.name,
-                                  onTap: () => _navigateToPath(folder.path),
-                                );
-                              },
-                            ),
+                          child: Row(
+                            children: <Widget>[
+                              Text(
+                                '文件夹 (${_folders.length})',
+                                style: TextStyle(
+                                  color: palette.textSecondary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const Spacer(),
+                              if (_folders.length > 4)
+                                InkWell(
+                                  onTap: _showFolderPickerSheet,
+                                  borderRadius: BorderRadius.circular(999),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 3),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Icon(CupertinoIcons.search,
+                                            size: 13, color: palette.accent),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          '快速查找',
+                                          style: TextStyle(
+                                            color: palette.accent,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                       ),
+                      SliverPadding(
+                        padding: EdgeInsets.fromLTRB(
+                          14,
+                          2,
+                          14,
+                          canCollapseFolders ? 4 : (isFolderOnlyDir ? 28 : 12),
+                        ),
+                        sliver: SliverGrid(
+                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: folderColumns,
+                            mainAxisSpacing: 8,
+                            crossAxisSpacing: 8,
+                            mainAxisExtent: 58,
+                          ),
+                          delegate: SliverChildBuilderDelegate(
+                            (BuildContext _, int index) {
+                              final folder = displayedFolders[index];
+                              return _FolderGridCard(
+                                name: folder.name,
+                                onTap: () => _navigateToPath(folder.path),
+                              );
+                            },
+                            childCount: displayedFolders.length,
+                          ),
+                        ),
+                      ),
+                      if (canCollapseFolders)
+                        SliverPadding(
+                          padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+                          sliver: SliverToBoxAdapter(
+                            child: Center(
+                              child: InkWell(
+                                onTap: () => setState(
+                                    () => _foldersExpanded = !_foldersExpanded),
+                                borderRadius: BorderRadius.circular(999),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 14, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: palette.surface,
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(color: palette.hairline),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Text(
+                                        _foldersExpanded
+                                            ? '收起部分文件夹'
+                                            : '展开全部 ${_folders.length} 个文件夹',
+                                        style: TextStyle(
+                                          color: palette.accent,
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Icon(
+                                        _foldersExpanded
+                                            ? CupertinoIcons.chevron_up
+                                            : CupertinoIcons.chevron_down,
+                                        size: 13,
+                                        color: palette.accent,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
 
-                    // 照片瀑布流网格
-                    if (_visiblePhotos.isEmpty)
+                    // 照片瀑布流网格（纯文件夹目录不再显示空图占位打扰视觉）
+                    if (_visiblePhotos.isEmpty && !isFolderOnlyDir)
                       SliverFillRemaining(
                         hasScrollBody: false,
                         child: Center(
@@ -617,7 +775,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                           ),
                         ),
                       )
-                    else
+                    else if (_visiblePhotos.isNotEmpty)
                       SliverPadding(
                         padding: EdgeInsets.fromLTRB(
                           2,
@@ -769,8 +927,9 @@ class _CrumbItem extends StatelessWidget {
   }
 }
 
-class _FolderChip extends StatelessWidget {
-  const _FolderChip({
+/// 多列平铺文件夹卡片（支持 2 行完整名称展示，点击面积大，无需左右滑动）
+class _FolderGridCard extends StatelessWidget {
+  const _FolderGridCard({
     required this.name,
     required this.onTap,
   });
@@ -788,32 +947,179 @@ class _FolderChip extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(14),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(14),
             border: Border.all(color: palette.hairline),
           ),
           child: Row(
-            mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              Icon(CupertinoIcons.folder_fill, color: palette.accent, size: 18),
-              const SizedBox(width: 8),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 160),
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: palette.accentSoft,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(CupertinoIcons.folder_fill,
+                    color: palette.accent, size: 18),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
                 child: Text(
                   name,
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: palette.textPrimary,
-                    fontSize: 13.5,
+                    fontSize: 13,
+                    height: 1.22,
                     fontWeight: FontWeight.w500,
                   ),
                 ),
               ),
-              const SizedBox(width: 4),
+              const SizedBox(width: 2),
               Icon(CupertinoIcons.chevron_right,
                   size: 13, color: palette.textTertiary),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 底部文件夹快速搜索与直达抽屉
+class _FolderSearchSheet extends StatefulWidget {
+  const _FolderSearchSheet({
+    required this.title,
+    required this.folders,
+  });
+
+  final String title;
+  final List<SmbEntry> folders;
+
+  @override
+  State<_FolderSearchSheet> createState() => _FolderSearchSheetState();
+}
+
+class _FolderSearchSheetState extends State<_FolderSearchSheet> {
+  final TextEditingController _searchController = TextEditingController();
+  String _keyword = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final query = _keyword.trim().toLowerCase();
+    final filtered = query.isEmpty
+        ? widget.folders
+        : widget.folders
+            .where((SmbEntry f) => f.name.toLowerCase().contains(query))
+            .toList(growable: false);
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: Container(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.72,
+        ),
+        decoration: BoxDecoration(
+          color: palette.surface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+          border: Border(top: BorderSide(color: palette.hairline)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const SizedBox(height: 10),
+              Container(
+                width: 38,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: palette.textTertiary.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 12, 12, 8),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        '选择文件夹 · ${widget.title} (${widget.folders.length})',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: palette.textPrimary,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: Icon(CupertinoIcons.xmark_circle_fill,
+                          color: palette.textTertiary),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: TextField(
+                  controller: _searchController,
+                  onChanged: (String v) => setState(() => _keyword = v),
+                  decoration: InputDecoration(
+                    hintText: '输入关键词筛选文件夹...',
+                    prefixIcon: Icon(CupertinoIcons.search,
+                        size: 18, color: palette.textSecondary),
+                    suffixIcon: _keyword.isNotEmpty
+                        ? IconButton(
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _keyword = '');
+                            },
+                            icon: Icon(CupertinoIcons.clear_circled_solid,
+                                size: 17, color: palette.textTertiary),
+                          )
+                        : null,
+                  ),
+                ),
+              ),
+              Flexible(
+                child: filtered.isEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 32),
+                        child: Text(
+                          '没有匹配「$_keyword」的文件夹',
+                          style: TextStyle(
+                              color: palette.textSecondary, fontSize: 13.5),
+                        ),
+                      )
+                    : ListView.separated(
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.fromLTRB(16, 2, 16, 18),
+                        itemCount: filtered.length,
+                        separatorBuilder: (BuildContext context, int index) =>
+                            const SizedBox(height: 6),
+                        itemBuilder: (BuildContext _, int index) {
+                          final folder = filtered[index];
+                          return _FolderGridCard(
+                            name: folder.name,
+                            onTap: () => Navigator.of(context).pop(folder.path),
+                          );
+                        },
+                      ),
+              ),
             ],
           ),
         ),

@@ -12,6 +12,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
 
 /**
  * Flutter <-> Android 原生 SMB2/3 桥接插件入口
@@ -55,7 +57,7 @@ class SmbNativeBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Ev
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "discoverHosts" -> {
-                val timeoutMs = call.argument<Int>("timeoutMs") ?: 2500
+                val timeoutMs = call.argument<Int>("timeoutMs") ?: 2400
                 scope.launch {
                     val hosts = SmbDiscoveryService.discover(timeoutMs)
                     mainHandler.post { result.success(hosts) }
@@ -119,6 +121,33 @@ class SmbNativeBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Ev
                 }
             }
 
+            "readFileBytes" -> {
+                val config = parseConfig(call, result) ?: return
+                val remotePath = call.argument<String>("remotePath")
+                val taskId = call.argument<String>("taskId")
+                if (remotePath.isNullOrEmpty() || taskId.isNullOrEmpty()) {
+                    result.error("INVALID_ARGS", "读取原图参数不完整", null)
+                    return
+                }
+                scope.launch {
+                    runCatching {
+                        sessionManager.readFileBytes(config, remotePath, taskId) { received, total ->
+                            mainHandler.post {
+                                progressSink?.success(
+                                    mapOf(
+                                        "taskId" to taskId,
+                                        "bytesReceived" to received,
+                                        "totalBytes" to total
+                                    )
+                                )
+                            }
+                        }
+                    }
+                        .onSuccess { bytes -> mainHandler.post { result.success(bytes) } }
+                        .onFailure { err -> mainHandler.post { result.error("READ_BYTES_FAILED", err.message, null) } }
+                }
+            }
+
             "downloadToFile" -> {
                 val config = parseConfig(call, result) ?: return
                 val remotePath = call.argument<String>("remotePath")
@@ -169,9 +198,63 @@ class SmbNativeBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Ev
                 }
             }
 
+            "saveOriginalBytesToGallery" -> {
+                val bytes = call.argument<ByteArray>("bytes")
+                val fileName = call.argument<String>("fileName")
+                val creationTs = call.argument<Number>("creationTimestampMs")?.toLong()
+                if (bytes == null || bytes.isEmpty() || fileName.isNullOrEmpty()) {
+                    result.error("INVALID_ARGS", "保存相册字节参数不完整", null)
+                    return
+                }
+                scope.launch {
+                    runCatching {
+                        MediaStoreSaver.saveOriginalBytes(appContext, bytes, fileName, creationTs)
+                    }
+                        .onSuccess { mainHandler.post { result.success(null) } }
+                        .onFailure { err -> mainHandler.post { result.error("SAVE_GALLERY_FAILED", err.message, null) } }
+                }
+            }
+
+            "saveRemoteOriginalToGallery" -> {
+                val config = parseConfig(call, result) ?: return
+                val remotePath = call.argument<String>("remotePath")
+                val fileName = call.argument<String>("fileName")
+                val taskId = call.argument<String>("taskId")
+                val creationTs = call.argument<Number>("creationTimestampMs")?.toLong()
+                if (remotePath.isNullOrEmpty() || fileName.isNullOrEmpty() || taskId.isNullOrEmpty()) {
+                    result.error("INVALID_ARGS", "远程保存相册参数不完整", null)
+                    return
+                }
+                scope.launch {
+                    val tempFile = File(appContext.cacheDir, "pv_save_${UUID.randomUUID()}_${File(fileName).name}")
+                    try {
+                        sessionManager.downloadToFile(config, remotePath, tempFile.absolutePath, taskId) { received, total ->
+                            mainHandler.post {
+                                progressSink?.success(
+                                    mapOf(
+                                        "taskId" to taskId,
+                                        "bytesReceived" to received,
+                                        "totalBytes" to total
+                                    )
+                                )
+                            }
+                        }
+                        MediaStoreSaver.saveOriginal(appContext, tempFile.absolutePath, fileName, creationTs)
+                        mainHandler.post { result.success(null) }
+                    } catch (err: Exception) {
+                        mainHandler.post { result.error("SAVE_GALLERY_FAILED", err.message, null) }
+                    } finally {
+                        // 无论成功、失败或取消，强制立即删除瞬时文件，确保零磁盘残留
+                        runCatching { tempFile.delete() }
+                    }
+                }
+            }
+
             "disconnectAll" -> {
-                sessionManager.disconnectAll()
-                result.success(null)
+                scope.launch {
+                    sessionManager.disconnectAll()
+                    mainHandler.post { result.success(null) }
+                }
             }
 
             "writeSecret" -> {

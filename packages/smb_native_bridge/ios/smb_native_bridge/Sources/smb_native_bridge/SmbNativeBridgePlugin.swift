@@ -8,6 +8,28 @@ public class SmbNativeBridgePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     private let discoveryService = SmbDiscoveryService()
     private let keychainStore = KeychainStore()
     private var progressSink: FlutterEventSink?
+    private var backgroundObserver: NSObjectProtocol?
+
+    public override init() {
+        super.init()
+        let pool = sessionPool
+        // App 进入后台时主动断开空闲 SMB 会话，防止再次回到前台复用系统已挂起的半死 Socket 干等超时
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            Task {
+                await pool.disconnectAll()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = backgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     public static func register(with registrar: FlutterPluginRegistrar) {
         let methodChannel = FlutterMethodChannel(
@@ -43,7 +65,7 @@ public class SmbNativeBridgePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
         switch call.method {
         case "discoverHosts":
-            let timeoutMs = (args["timeoutMs"] as? Int) ?? 2500
+            let timeoutMs = (args["timeoutMs"] as? Int) ?? 2400
             Task {
                 let hosts = await discoveryService.discover(timeoutMs: timeoutMs)
                 await MainActor.run {
@@ -136,6 +158,39 @@ public class SmbNativeBridgePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
                 }
             }
 
+        case "readFileBytes":
+            guard let config = parseConfig(args, result: result),
+                  let remotePath = args["remotePath"] as? String,
+                  let taskId = args["taskId"] as? String else {
+                result(FlutterError(code: "INVALID_ARGS", message: "读取原图参数不完整", details: nil))
+                return
+            }
+            let pool = sessionPool
+            Task {
+                defer {
+                    Task { await pool.clearCancelFlag(taskId: taskId) }
+                }
+                do {
+                    let rawData = try await pool.readFileBytes(
+                        config: config,
+                        remotePath: remotePath,
+                        taskId: taskId
+                    ) { [weak self] received, total in
+                        DispatchQueue.main.async {
+                            self?.progressSink?([
+                                "taskId": taskId,
+                                "bytesReceived": received,
+                                "totalBytes": total
+                            ])
+                        }
+                    }
+                    let typed = FlutterStandardTypedData(bytes: rawData)
+                    await MainActor.run { result(typed) }
+                } catch {
+                    await MainActor.run { result(flutterError(code: "READ_BYTES_FAILED", error: error)) }
+                }
+            }
+
         case "downloadToFile":
             guard let config = parseConfig(args, result: result),
                   let remotePath = args["remotePath"] as? String,
@@ -144,12 +199,13 @@ public class SmbNativeBridgePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
                 result(FlutterError(code: "INVALID_ARGS", message: "下载参数不完整", details: nil))
                 return
             }
+            let downloadPool = sessionPool
             Task {
                 defer {
-                    Task { await sessionPool.clearCancelFlag(taskId: taskId) }
+                    Task { await downloadPool.clearCancelFlag(taskId: taskId) }
                 }
                 do {
-                    try await sessionPool.downloadToFile(
+                    try await downloadPool.downloadToFile(
                         config: config,
                         remotePath: remotePath,
                         localFilePath: localFilePath,
@@ -190,6 +246,71 @@ public class SmbNativeBridgePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
                 do {
                     try await PhotoLibrarySaver.saveOriginal(
                         localFilePath: localFilePath,
+                        fileName: fileName,
+                        creationTimestampMs: creationTimestampMs
+                    )
+                    await MainActor.run { result(nil) }
+                } catch {
+                    await MainActor.run { result(flutterError(code: "SAVE_GALLERY_FAILED", error: error)) }
+                }
+            }
+
+        case "saveOriginalBytesToGallery":
+            guard let typedBytes = args["bytes"] as? FlutterStandardTypedData,
+                  let fileName = args["fileName"] as? String else {
+                result(FlutterError(code: "INVALID_ARGS", message: "保存相册字节参数不完整", details: nil))
+                return
+            }
+            let creationTimestampMs = (args["creationTimestampMs"] as? NSNumber)?.int64Value
+            let rawData = typedBytes.data
+            Task {
+                do {
+                    try await PhotoLibrarySaver.saveOriginalData(
+                        rawData,
+                        fileName: fileName,
+                        creationTimestampMs: creationTimestampMs
+                    )
+                    await MainActor.run { result(nil) }
+                } catch {
+                    await MainActor.run { result(flutterError(code: "SAVE_GALLERY_FAILED", error: error)) }
+                }
+            }
+
+        case "saveRemoteOriginalToGallery":
+            guard let config = parseConfig(args, result: result),
+                  let remotePath = args["remotePath"] as? String,
+                  let fileName = args["fileName"] as? String,
+                  let taskId = args["taskId"] as? String else {
+                result(FlutterError(code: "INVALID_ARGS", message: "远程保存相册参数不完整", details: nil))
+                return
+            }
+            let creationTimestampMs = (args["creationTimestampMs"] as? NSNumber)?.int64Value
+            let savePool = sessionPool
+            Task {
+                let tempFile = URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("pv_save_\(UUID().uuidString)_\((fileName as NSString).lastPathComponent)")
+                defer {
+                    // 无论成功、失败或取消，强制立即删除瞬时临时文件，确保零磁盘残留
+                    try? FileManager.default.removeItem(at: tempFile)
+                    Task { await savePool.clearCancelFlag(taskId: taskId) }
+                }
+                do {
+                    try await savePool.downloadToFile(
+                        config: config,
+                        remotePath: remotePath,
+                        localFilePath: tempFile.path,
+                        taskId: taskId
+                    ) { [weak self] received, total in
+                        DispatchQueue.main.async {
+                            self?.progressSink?([
+                                "taskId": taskId,
+                                "bytesReceived": received,
+                                "totalBytes": total
+                            ])
+                        }
+                    }
+                    try await PhotoLibrarySaver.saveOriginal(
+                        localFilePath: tempFile.path,
                         fileName: fileName,
                         creationTimestampMs: creationTimestampMs
                     )

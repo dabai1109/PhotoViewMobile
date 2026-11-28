@@ -391,10 +391,9 @@ class DemoSmbRepository implements SmbRepository {
   }
 
   @override
-  Future<void> downloadOriginalToFile(
+  Future<Uint8List> readOriginalBytes(
     SmbSource source, {
     required SmbEntry entry,
-    required String localFilePath,
     required String taskId,
   }) async {
     _cancelledTasks.remove(taskId);
@@ -404,9 +403,9 @@ class DemoSmbRepository implements SmbRepository {
     for (int step = 1; step <= 4; step++) {
       if (_cancelledTasks.contains(taskId)) {
         _cancelledTasks.remove(taskId);
-        throw StateError('下载已取消');
+        throw StateError('加载已取消');
       }
-      await Future<void>.delayed(const Duration(milliseconds: 35));
+      await Future<void>.delayed(const Duration(milliseconds: 25));
       _progressController.add(
         NativeDownloadProgress(
           taskId: taskId,
@@ -416,9 +415,7 @@ class DemoSmbRepository implements SmbRepository {
       );
     }
 
-    final file = File(localFilePath);
-    await file.parent.create(recursive: true);
-    final hiResBytes = _generatedImageCache.putIfAbsent(
+    return _generatedImageCache.putIfAbsent(
       'full_${entry.path}',
       () => _renderSyntheticBmp(
         width: 480,
@@ -427,12 +424,43 @@ class DemoSmbRepository implements SmbRepository {
         seed: asset.seed,
       ),
     );
+  }
+
+  @override
+  Future<void> downloadOriginalToFile(
+    SmbSource source, {
+    required SmbEntry entry,
+    required String localFilePath,
+    required String taskId,
+  }) async {
+    final hiResBytes = await readOriginalBytes(source, entry: entry, taskId: taskId);
+    final file = File(localFilePath);
+    await file.parent.create(recursive: true);
     await file.writeAsBytes(hiResBytes, flush: true);
   }
 
   @override
   Future<void> cancelDownload(String taskId) async {
     _cancelledTasks.add(taskId);
+  }
+
+  @override
+  Future<void> saveOriginalBytesToGallery({
+    required Uint8List bytes,
+    required String fileName,
+    int? creationTimestampMs,
+  }) async {
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+  }
+
+  @override
+  Future<void> saveRemoteOriginalToGallery(
+    SmbSource source, {
+    required SmbEntry entry,
+    required String taskId,
+  }) async {
+    await readOriginalBytes(source, entry: entry, taskId: taskId);
+    await Future<void>.delayed(const Duration(milliseconds: 60));
   }
 
   @override

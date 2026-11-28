@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../../data/cache/photo_cache_manager.dart';
 import '../../data/models/smb_source.dart';
 import '../../data/repositories/demo_smb_repository.dart';
@@ -35,6 +37,8 @@ class AppDependencies {
   Future<void> init() async {
     await sourceStore.init();
     cacheManager.updateConcurrency(sourceStore.settings.maxConcurrency);
+    // 后台静默清理旧版本可能残留在手机存储中的图片缓存目录，确保零磁盘占用
+    unawaited(cacheManager.purgeLegacyDiskCache());
   }
 
   SmbRepository repositoryFor(SmbSource source) {

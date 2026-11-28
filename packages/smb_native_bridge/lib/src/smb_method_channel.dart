@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
@@ -127,6 +128,29 @@ class SmbNativeBridge {
     );
   }
 
+  /// 零落盘极速流式读取远程原图原始字节至内存（走专属高速 SMB 通道，支持实时进度与随时取消）
+  Future<Uint8List> readFileBytes(
+    NativeSmbConfig config, {
+    required String remotePath,
+    required String taskId,
+  }) async {
+    final Uint8List? bytes = await _channel.invokeMethod<Uint8List>(
+      'readFileBytes',
+      <String, Object?>{
+        'config': config.toMap(),
+        'remotePath': remotePath,
+        'taskId': taskId,
+      },
+    );
+    if (bytes == null || bytes.isEmpty) {
+      throw PlatformException(
+        code: 'EMPTY_ORIGINAL',
+        message: '原生层未返回原图数据',
+      );
+    }
+    return bytes;
+  }
+
   /// 将远程原片流式下载到本地文件路径（支持进度流与取消）
   Future<void> downloadToFile(
     NativeSmbConfig config, {
@@ -150,6 +174,42 @@ class SmbNativeBridge {
     await _channel.invokeMethod<void>(
       'cancelDownload',
       <String, Object?>{'taskId': taskId},
+    );
+  }
+
+  /// 将内存中的原片原始字节无损写入系统相册（全程零磁盘临时文件，100% 保留原始格式与 EXIF）
+  Future<void> saveOriginalBytesToGallery({
+    required Uint8List bytes,
+    required String fileName,
+    int? creationTimestampMs,
+  }) async {
+    await _channel.invokeMethod<void>(
+      'saveOriginalBytesToGallery',
+      <String, Object?>{
+        'bytes': bytes,
+        'fileName': fileName,
+        'creationTimestampMs': creationTimestampMs,
+      },
+    );
+  }
+
+  /// 直接将远程原片流式拉取并无损写入系统相册（原生层用完即删瞬时文件，手机零缓存残留）
+  Future<void> saveRemoteOriginalToGallery(
+    NativeSmbConfig config, {
+    required String remotePath,
+    required String fileName,
+    required String taskId,
+    int? creationTimestampMs,
+  }) async {
+    await _channel.invokeMethod<void>(
+      'saveRemoteOriginalToGallery',
+      <String, Object?>{
+        'config': config.toMap(),
+        'remotePath': remotePath,
+        'fileName': fileName,
+        'taskId': taskId,
+        'creationTimestampMs': creationTimestampMs,
+      },
     );
   }
 

@@ -127,11 +127,57 @@ def patch_android_manifest() -> None:
     print(f"[ok] 已注入 Android 权限与应用名 -> {manifest_path}")
 
 
+def patch_ios_launch_screen() -> None:
+    """将默认纯白 LaunchScreen 背景改为暗房深墨黑 (#0A0A0C)，消除冷启动白屏闪烁。"""
+    storyboard_path = ROOT / "ios" / "Runner" / "Base.lproj" / "LaunchScreen.storyboard"
+    if not storyboard_path.exists():
+        print("[skip] 未找到 LaunchScreen.storyboard")
+        return
+
+    content = storyboard_path.read_text(encoding="utf-8")
+    dark_color = (
+        '<color key="backgroundColor" '
+        'red="0.039215686274509803" green="0.039215686274509803" '
+        'blue="0.047058823529411764" alpha="1" '
+        'colorSpace="custom" customColorSpace="sRGB"/>'
+    )
+    updated, count = re.subn(
+        r'<color key="backgroundColor"[^>]*/>',
+        dark_color,
+        content,
+    )
+    if count > 0 and updated != content:
+        storyboard_path.write_text(updated, encoding="utf-8")
+        print(f"[ok] 已将 iOS LaunchScreen 背景改为暗房深黑 -> {storyboard_path}")
+
+
+def patch_android_launch_background() -> None:
+    """将 Android 启动画布由默认白色改为暗房深墨黑 (#0A0A0C)，消除启动白屏。"""
+    dark_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '    <item>\n'
+        '        <shape android:shape="rectangle">\n'
+        '            <solid android:color="#0A0A0C" />\n'
+        '        </shape>\n'
+        '    </item>\n'
+        '</layer-list>\n'
+    )
+    res_dir = ROOT / "android" / "app" / "src" / "main" / "res"
+    for rel in ("drawable/launch_background.xml", "drawable-v21/launch_background.xml"):
+        target = res_dir / rel
+        if target.exists():
+            target.write_text(dark_xml, encoding="utf-8")
+            print(f"[ok] 已将 Android 启动背景改为暗房深黑 -> {target}")
+
+
 def main() -> int:
     patch_ios_info_plist()
     patch_ios_podfile()
     patch_ios_pbxproj_deployment_target()
+    patch_ios_launch_screen()
     patch_android_manifest()
+    patch_android_launch_background()
     return 0
 
 

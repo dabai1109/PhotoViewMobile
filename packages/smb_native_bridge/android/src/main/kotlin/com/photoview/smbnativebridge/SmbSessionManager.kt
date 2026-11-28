@@ -8,6 +8,8 @@ import com.hierynomus.protocol.commons.EnumWithValue
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.connection.Connection
+import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -15,6 +17,7 @@ import java.io.FileOutputStream
 import java.util.EnumSet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 data class AndroidSmbConfig(
     val host: String,
@@ -25,6 +28,9 @@ data class AndroidSmbConfig(
     val domain: String,
     val isGuest: Boolean
 ) {
+    val poolKey: String
+        get() = "${host.lowercase()}:$port|$domain|$username|${shareName.lowercase()}"
+
     companion object {
         fun fromMap(map: Map<*, *>): AndroidSmbConfig {
             val isGuest = (map["isGuest"] as? Boolean) ?: false
@@ -42,41 +48,118 @@ data class AndroidSmbConfig(
 }
 
 /**
- * 基于 smbj 0.15.0 的 SMB2/3 客户端（支持头部 Range Read、目录列举与流式进度下载）
+ * 基于 smbj 0.15.0 的多通道长连接复用 SMB2/3 客户端：
+ * - 分离「浏览/缩略图通道」(2 路长连接复用) 与「原图高优专属通道」(独立长连接)，消除每次请求重复 TCP+NTLM 握手开销
+ * - 512KB 流式大缓冲直读原图内存，兼顾极速打开与零落盘
+ * - 连接异常自动失效并重连重试 1 次
  */
 class SmbSessionManager {
+    private class PooledChannel(
+        val connection: Connection,
+        val session: Session,
+        val share: DiskShare,
+        @Volatile var lastUsedMs: Long = System.currentTimeMillis()
+    ) {
+        val lock = Any()
+
+        fun closeQuietly() {
+            runCatching { share.close() }
+            runCatching { session.close() }
+            runCatching { connection.close() }
+        }
+    }
+
+    private val pool = ConcurrentHashMap<String, PooledChannel>()
+    private val poolCreationLock = Any()
+    private val thumbSlotCounter = AtomicInteger(0)
     private val cancelledTasks = ConcurrentHashMap.newKeySet<String>()
     private val supportedImageExts = setOf("jpg", "jpeg", "png", "heic", "heif", "webp", "gif")
+    private val maxIdleMs = 90_000L
 
     private val client: SMBClient by lazy {
         val smbConfig = SmbConfig.builder()
-            .withTimeout(15, TimeUnit.SECONDS)
-            .withSoTimeout(20, TimeUnit.SECONDS)
+            .withTimeout(12, TimeUnit.SECONDS)
+            .withSoTimeout(15, TimeUnit.SECONDS)
+            .withBufferSize(1024 * 1024)
             .build()
         SMBClient(smbConfig)
     }
 
-    private fun <T> withDiskShare(config: AndroidSmbConfig, block: (DiskShare) -> T): T {
+    private fun acquireChannel(config: AndroidSmbConfig, channel: String): PooledChannel {
         require(config.host.isNotEmpty()) { "SMB 主机地址不能为空" }
         require(config.shareName.isNotEmpty()) { "共享文件夹名称不能为空" }
 
-        val auth = if (config.isGuest || config.username.isEmpty()) {
-            AuthenticationContext.guest()
-        } else {
-            AuthenticationContext(config.username, config.password.toCharArray(), config.domain)
+        val now = System.currentTimeMillis()
+        val key = "${config.poolKey}#$channel"
+
+        val existing = pool[key]
+        if (existing != null && existing.connection.isConnected && (now - existing.lastUsedMs) < maxIdleMs) {
+            existing.lastUsedMs = now
+            return existing
         }
 
-        return client.connect(config.host, config.port).use { connection ->
-            connection.authenticate(auth).use { session ->
-                (session.connectShare(config.shareName) as DiskShare).use { share ->
-                    block(share)
+        synchronized(poolCreationLock) {
+            val rechecked = pool[key]
+            if (rechecked != null && rechecked.connection.isConnected && (now - rechecked.lastUsedMs) < maxIdleMs) {
+                rechecked.lastUsedMs = now
+                return rechecked
+            }
+            pool.remove(key)?.closeQuietly()
+
+            val auth = if (config.isGuest || config.username.isEmpty()) {
+                AuthenticationContext.guest()
+            } else {
+                AuthenticationContext(config.username, config.password.toCharArray(), config.domain)
+            }
+            val connection = client.connect(config.host, config.port)
+            try {
+                val session = connection.authenticate(auth)
+                val share = session.connectShare(config.shareName) as DiskShare
+                val created = PooledChannel(connection, session, share, now)
+                pool[key] = created
+                return created
+            } catch (e: Exception) {
+                runCatching { connection.close() }
+                throw e
+            }
+        }
+    }
+
+    private fun invalidateChannel(config: AndroidSmbConfig, channel: String) {
+        val key = "${config.poolKey}#$channel"
+        pool.remove(key)?.closeQuietly()
+    }
+
+    private fun <T> withPooledShare(
+        config: AndroidSmbConfig,
+        channel: String,
+        allowRetry: Boolean = true,
+        block: (DiskShare) -> T
+    ): T {
+        val pooled = acquireChannel(config, channel)
+        return try {
+            synchronized(pooled.lock) {
+                pooled.lastUsedMs = System.currentTimeMillis()
+                block(pooled.share)
+            }
+        } catch (e: Exception) {
+            if (e is InterruptedException || !allowRetry) {
+                if (e !is InterruptedException) {
+                    invalidateChannel(config, channel)
                 }
+                throw e
+            }
+            invalidateChannel(config, channel)
+            val fresh = acquireChannel(config, channel)
+            synchronized(fresh.lock) {
+                fresh.lastUsedMs = System.currentTimeMillis()
+                block(fresh.share)
             }
         }
     }
 
     fun testConnection(config: AndroidSmbConfig): Boolean {
-        return withDiskShare(config) { share ->
+        return withPooledShare(config, channel = "browse_0", allowRetry = false) { share ->
             share.list("")
             true
         }
@@ -84,7 +167,7 @@ class SmbSessionManager {
 
     fun listDirectory(config: AndroidSmbConfig, path: String): List<Map<String, Any>> {
         val normalized = normalizePath(path)
-        return withDiskShare(config) { share ->
+        return withPooledShare(config, channel = "browse_0") { share ->
             val items = share.list(normalized)
             val result = ArrayList<Map<String, Any>>(items.size)
             for (info in items) {
@@ -119,12 +202,13 @@ class SmbSessionManager {
         preferExifHeader: Boolean
     ): Map<String, Any> {
         val normalized = normalizePath(path)
-        return withDiskShare(config) { share ->
+        val slot = (thumbSlotCounter.getAndIncrement() and 0x7FFFFFFF) % 2
+        return withPooledShare(config, channel = "thumb_$slot") { share ->
             if (preferExifHeader && AndroidImageProcessor.supportsHeaderSlice(normalized)) {
-                val header = readRange(share, normalized, 0L, 131_072)
+                val header = readRange(share, normalized, 0L, 196_608)
                 val extracted = AndroidImageProcessor.extractFromHeader(header, maxPixelSize, quality)
                 if (extracted != null) {
-                    return@withDiskShare mapOf(
+                    return@withPooledShare mapOf(
                         "bytes" to extracted.bytes,
                         "source" to "exif_header",
                         "width" to extracted.width,
@@ -149,10 +233,60 @@ class SmbSessionManager {
 
     fun fetchExif(config: AndroidSmbConfig, path: String): Map<String, Any> {
         val normalized = normalizePath(path)
-        return withDiskShare(config) { share ->
+        return withPooledShare(config, channel = "browse_0") { share ->
             val header = readRange(share, normalized, 0L, 196_608)
             val parsed = AndroidImageProcessor.parseExif(header)
             if (parsed.isNotEmpty()) parsed else AndroidImageProcessor.parseExif(readAll(share, normalized))
+        }
+    }
+
+    /**
+     * 零落盘极速流式读取原图字节至内存（专属 original 通道 + 512KB 大缓冲）
+     */
+    fun readFileBytes(
+        config: AndroidSmbConfig,
+        remotePath: String,
+        taskId: String,
+        onProgress: (Long, Long) -> Unit
+    ): ByteArray {
+        cancelledTasks.remove(taskId)
+        val normalized = normalizePath(remotePath)
+
+        return try {
+            withPooledShare(config, channel = "original") { share ->
+                val totalSize = share.getFileInformation(normalized).standardInformation.endOfFile
+                val initialCapacity = if (totalSize in 1..(64L * 1024 * 1024)) totalSize.toInt() else 512 * 1024
+                val out = ByteArrayOutputStream(initialCapacity)
+                share.openFile(
+                    normalized,
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                ).use { remoteFile ->
+                    val buffer = ByteArray(512 * 1024)
+                    var offset = 0L
+                    var lastReport = 0L
+                    while (true) {
+                        if (cancelledTasks.contains(taskId)) {
+                            throw InterruptedException("加载已取消")
+                        }
+                        val read = remoteFile.read(buffer, offset, 0, buffer.size)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        offset += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 80 || (totalSize > 0 && offset >= totalSize)) {
+                            lastReport = now
+                            onProgress(offset, totalSize)
+                        }
+                    }
+                }
+                out.toByteArray()
+            }
+        } finally {
+            cancelledTasks.remove(taskId)
         }
     }
 
@@ -168,36 +302,40 @@ class SmbSessionManager {
         val destFile = File(localFilePath)
         destFile.parentFile?.mkdirs()
 
-        withDiskShare(config) { share ->
-            val totalSize = share.getFileInformation(normalized).standardInformation.endOfFile
-            share.openFile(
-                normalized,
-                EnumSet.of(AccessMask.GENERIC_READ),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OPEN,
-                null
-            ).use { remoteFile ->
-                FileOutputStream(destFile).use { out ->
-                    val buffer = ByteArray(128 * 1024)
-                    var offset = 0L
-                    var lastReport = 0L
-                    while (true) {
-                        if (cancelledTasks.contains(taskId)) {
-                            throw InterruptedException("下载已取消")
-                        }
-                        val read = remoteFile.read(buffer, offset, 0, buffer.size)
-                        if (read <= 0) break
-                        out.write(buffer, 0, read)
-                        offset += read
-                        val now = System.currentTimeMillis()
-                        if (now - lastReport >= 80 || offset >= totalSize) {
-                            lastReport = now
-                            onProgress(offset, totalSize)
+        try {
+            withPooledShare(config, channel = "original") { share ->
+                val totalSize = share.getFileInformation(normalized).standardInformation.endOfFile
+                share.openFile(
+                    normalized,
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                ).use { remoteFile ->
+                    FileOutputStream(destFile).use { out ->
+                        val buffer = ByteArray(512 * 1024)
+                        var offset = 0L
+                        var lastReport = 0L
+                        while (true) {
+                            if (cancelledTasks.contains(taskId)) {
+                                throw InterruptedException("下载已取消")
+                            }
+                            val read = remoteFile.read(buffer, offset, 0, buffer.size)
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                            offset += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport >= 80 || (totalSize > 0 && offset >= totalSize)) {
+                                lastReport = now
+                                onProgress(offset, totalSize)
+                            }
                         }
                     }
                 }
             }
+        } finally {
+            cancelledTasks.remove(taskId)
         }
     }
 
@@ -207,6 +345,9 @@ class SmbSessionManager {
 
     fun disconnectAll() {
         cancelledTasks.clear()
+        val entries = pool.values.toList()
+        pool.clear()
+        entries.forEach { it.closeQuietly() }
     }
 
     private fun readRange(share: DiskShare, path: String, offset: Long, maxBytes: Int): ByteArray {
@@ -218,8 +359,8 @@ class SmbSessionManager {
             SMB2CreateDisposition.FILE_OPEN,
             null
         ).use { file ->
-            val out = ByteArrayOutputStream()
-            val chunk = ByteArray(32 * 1024)
+            val out = ByteArrayOutputStream(minOf(maxBytes, 256 * 1024))
+            val chunk = ByteArray(64 * 1024)
             var currentOffset = offset
             var remaining = maxBytes
             while (remaining > 0) {
@@ -243,8 +384,8 @@ class SmbSessionManager {
             SMB2CreateDisposition.FILE_OPEN,
             null
         ).use { file ->
-            val out = ByteArrayOutputStream()
-            val chunk = ByteArray(64 * 1024)
+            val out = ByteArrayOutputStream(256 * 1024)
+            val chunk = ByteArray(256 * 1024)
             var offset = 0L
             while (true) {
                 val read = file.read(chunk, offset, 0, chunk.size)

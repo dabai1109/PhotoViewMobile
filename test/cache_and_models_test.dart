@@ -84,7 +84,7 @@ void main() {
     });
   });
 
-  group('PhotoCacheManager 二级缓存与预加载测试', () {
+  group('PhotoCacheManager 纯内存零落盘与调度测试', () {
     late Directory tempRoot;
     late PhotoCacheManager cacheManager;
     late DemoSmbRepository demoRepo;
@@ -93,7 +93,7 @@ void main() {
     setUp(() async {
       tempRoot = await Directory.systemTemp.createTemp('photoview_test_');
       cacheManager = PhotoCacheManager(
-        overrideCacheRoot: tempRoot,
+        overrideLegacyCacheRoot: tempRoot,
         maxMemoryItems: 10,
       );
       demoRepo = DemoSmbRepository();
@@ -106,7 +106,7 @@ void main() {
       }
     });
 
-    test('首次拉取写入 L1/L2 缓存，二次加载内存同步命中并统计省流', () async {
+    test('缩略图与原图仅存内存不落盘，并正确统计省流与清理', () async {
       final entries = await demoRepo.listDirectory(demoSource);
       final firstPhoto = entries.firstWhere((e) => !e.isDirectory);
 
@@ -121,33 +121,79 @@ void main() {
       expect(bytes, isNotNull);
       expect(bytes!.length, greaterThan(54));
 
+      // 确认未向磁盘创建任何缓存文件
+      final diskFiles = await tempRoot.list(recursive: true).toList();
+      expect(diskFiles, isEmpty);
+
       final key = cacheManager.buildThumbKey(demoSource, firstPhoto, 420);
       expect(cacheManager.getMemoryThumbnail(key), isNotNull);
 
-      final stats = await cacheManager.computeStats();
+      final origBytes = await cacheManager.loadOriginalBytes(
+        repository: demoRepo,
+        source: demoSource,
+        entry: firstPhoto,
+      );
+      expect(origBytes.length, greaterThan(54));
+      expect(cacheManager.getMemoryOriginal(demoSource, firstPhoto), isNotNull);
+
+      final stats = cacheManager.computeStats();
       expect(stats.memoryThumbCount, equals(1));
+      expect(stats.memoryOriginalCount, equals(1));
       expect(stats.exifFastHits + stats.fullDecodeFallbacks, equals(1));
+
+      cacheManager.clearOriginalMemoryCache();
+      expect(cacheManager.getMemoryOriginal(demoSource, firstPhoto), isNull);
+
+      await cacheManager.clearAllCaches();
+      final afterClear = cacheManager.computeStats();
+      expect(afterClear.totalMemoryBytes, equals(0));
+      expect(afterClear.memoryThumbCount, equals(0));
     });
 
-    test('原片下载落盘缓存与清理生效', () async {
+    test('启动清理老版本遗留的磁盘图片缓存目录', () async {
+      final legacyDir = Directory('${tempRoot.path}${Platform.pathSeparator}photoview_cache');
+      await legacyDir.create(recursive: true);
+      final staleFile = File('${legacyDir.path}${Platform.pathSeparator}old.jpg');
+      await staleFile.writeAsBytes(<int>[1, 2, 3, 4]);
+      expect(await staleFile.exists(), isTrue);
+
+      await cacheManager.purgeLegacyDiskCache();
+      expect(await legacyDir.exists(), isFalse);
+    });
+
+    test('多订阅者并发请求同一缩略图时，单个旧订阅者取消不误杀其余订阅者', () async {
       final entries = await demoRepo.listDirectory(demoSource);
       final photo = entries.firstWhere((e) => !e.isDirectory);
 
-      final file = await cacheManager.loadOriginalFile(
+      final tokenA = ThumbnailRequestToken();
+      final tokenB = ThumbnailRequestToken();
+
+      cacheManager.pauseThumbnails();
+      final futA = cacheManager.loadThumbnail(
         repository: demoRepo,
         source: demoSource,
         entry: photo,
+        maxPixelSize: 420,
+        preferExifHeader: true,
+        token: tokenA,
       );
-      expect(await file.exists(), isTrue);
-      expect(await file.length(), greaterThan(54));
+      final futB = cacheManager.loadThumbnail(
+        repository: demoRepo,
+        source: demoSource,
+        entry: photo,
+        maxPixelSize: 420,
+        preferExifHeader: true,
+        token: tokenB,
+      );
 
-      final cached = await cacheManager.getCachedOriginalFile(demoSource, photo);
-      expect(cached?.path, equals(file.path));
+      // 模拟旧瓦片滚出视口被销毁，但新瓦片仍在等待
+      tokenA.cancel();
+      cacheManager.resumeThumbnails();
 
-      await cacheManager.clearAllCaches();
-      final afterClear = await cacheManager.computeStats();
-      expect(afterClear.totalDiskBytes, equals(0));
-      expect(afterClear.memoryThumbCount, equals(0));
+      final resultB = await futB;
+      final resultA = await futA;
+      expect(resultB, isNotNull);
+      expect(resultA, isNotNull);
     });
   });
 }

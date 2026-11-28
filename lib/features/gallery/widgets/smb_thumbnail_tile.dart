@@ -11,9 +11,9 @@ import '../../../data/models/smb_entry.dart';
 import '../../../data/models/smb_source.dart';
 
 /// 极速缩略图网格瓦片：
-/// - L1 内存命中同步直出（0 帧闪烁）
+/// - 纯内存命中同步直出（0 帧闪烁）
 /// - 滚出视口立即取消排队中的 SMB 请求
-/// - 多选状态平滑微缩放与高对比琥珀勾选环
+/// - 加载或解码失败自动静默重试 1 次，仍失败时提供清晰的轻触重试状态，杜绝无声灰块
 class SmbThumbnailTile extends StatefulWidget {
   const SmbThumbnailTile({
     super.key,
@@ -43,7 +43,9 @@ class SmbThumbnailTile extends StatefulWidget {
 class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
   Uint8List? _bytes;
   bool _failed = false;
+  bool _didAutoRetry = false;
   ThumbnailRequestToken? _requestToken;
+  Timer? _retryTimer;
 
   @override
   void initState() {
@@ -56,20 +58,28 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.entry.versionSignature != widget.entry.versionSignature ||
         oldWidget.source.id != widget.source.id) {
-      _requestToken?.cancel();
+      _cancelPending();
       _bytes = null;
       _failed = false;
+      _didAutoRetry = false;
       _loadThumbnail();
     }
   }
 
   @override
   void dispose() {
-    _requestToken?.cancel();
+    _cancelPending();
     super.dispose();
   }
 
-  void _loadThumbnail() {
+  void _cancelPending() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _requestToken?.cancel();
+    _requestToken = null;
+  }
+
+  void _loadThumbnail({bool forceFullDecode = false}) {
     final settings = widget.deps.sourceStore.settings;
     final key = widget.deps.cacheManager.buildThumbKey(
       widget.source,
@@ -77,11 +87,14 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
       settings.thumbnailMaxPixel,
     );
 
-    // L1 内存同步命中：首帧直出，无任何异步延迟
-    final memHit = widget.deps.cacheManager.getMemoryThumbnail(key);
-    if (memHit != null) {
-      _bytes = memHit;
-      return;
+    // 内存同步命中：首帧直出，无任何异步延迟
+    if (!forceFullDecode) {
+      final memHit = widget.deps.cacheManager.getMemoryThumbnail(key);
+      if (memHit != null) {
+        _bytes = memHit;
+        _failed = false;
+        return;
+      }
     }
 
     final token = ThumbnailRequestToken();
@@ -94,17 +107,44 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
             source: widget.source,
             entry: widget.entry,
             maxPixelSize: settings.thumbnailMaxPixel,
-            preferExifHeader: settings.preferExifHeader,
+            preferExifHeader: forceFullDecode ? false : settings.preferExifHeader,
             token: token,
           )
           .then((Uint8List? data) {
         if (!mounted || token.isCancelled) return;
+        if (data != null && data.isNotEmpty) {
+          setState(() {
+            _bytes = data;
+            _failed = false;
+          });
+          return;
+        }
+        // 首次偶发失败自动延迟重试 1 次（关闭头部切片直接走主图完整硬解兜底）
+        if (!_didAutoRetry) {
+          _didAutoRetry = true;
+          _retryTimer?.cancel();
+          _retryTimer = Timer(const Duration(milliseconds: 550), () {
+            if (mounted && _bytes == null) {
+              _loadThumbnail(forceFullDecode: true);
+            }
+          });
+          return;
+        }
         setState(() {
-          _bytes = data;
-          _failed = data == null;
+          _bytes = null;
+          _failed = true;
         });
       }),
     );
+  }
+
+  void _manualRetry() {
+    if (!mounted) return;
+    setState(() {
+      _failed = false;
+      _bytes = null;
+    });
+    _loadThumbnail(forceFullDecode: true);
   }
 
   @override
@@ -113,7 +153,7 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
     final badge = widget.entry.badgeLabel;
 
     return GestureDetector(
-      onTap: widget.onTap,
+      onTap: _failed && !widget.selectionMode ? _manualRetry : widget.onTap,
       onLongPress: widget.onLongPress,
       child: AnimatedScale(
         scale: widget.selected ? 0.92 : 1.0,
@@ -133,16 +173,13 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
                     fit: BoxFit.cover,
                     gaplessPlayback: true,
                     filterQuality: FilterQuality.low,
+                    errorBuilder: (BuildContext context, Object error, StackTrace? stackTrace) {
+                      return _buildFailedPlaceholder(palette);
+                    },
                   ),
                 )
               else if (_failed)
-                Center(
-                  child: Icon(
-                    CupertinoIcons.photo,
-                    size: 22,
-                    color: palette.textTertiary.withValues(alpha: 0.6),
-                  ),
-                ),
+                _buildFailedPlaceholder(palette),
 
               // 格式角标（仅 HEIC / GIF / WebP / PNG 极简标注）
               if (badge != null && !widget.selectionMode)
@@ -205,6 +242,29 @@ class _SmbThumbnailTileState extends State<SmbThumbnailTile> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildFailedPlaceholder(AppPalette palette) {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(
+            CupertinoIcons.refresh,
+            size: 18,
+            color: palette.textTertiary.withValues(alpha: 0.8),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            '重试',
+            style: TextStyle(
+              color: palette.textTertiary.withValues(alpha: 0.8),
+              fontSize: 10,
+            ),
+          ),
+        ],
       ),
     );
   }

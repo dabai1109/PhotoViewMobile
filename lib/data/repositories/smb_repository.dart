@@ -25,7 +25,7 @@ class ThumbnailFetchResult {
 abstract class SmbRepository {
   Stream<NativeDownloadProgress> get downloadProgressStream;
 
-  Future<List<DiscoveredHost>> discoverHosts({int timeoutMs = 2600});
+  Future<List<DiscoveredHost>> discoverHosts({int timeoutMs = 2400});
 
   Future<List<SmbShareInfo>> listShares({
     required String host,
@@ -50,6 +50,13 @@ abstract class SmbRepository {
 
   Future<PhotoExif> fetchExif(SmbSource source, {required SmbEntry entry});
 
+  /// 零落盘极速读取远程原图原始字节至内存（支持实时进度上报与随时取消）
+  Future<Uint8List> readOriginalBytes(
+    SmbSource source, {
+    required SmbEntry entry,
+    required String taskId,
+  });
+
   Future<void> downloadOriginalToFile(
     SmbSource source, {
     required SmbEntry entry,
@@ -58,6 +65,20 @@ abstract class SmbRepository {
   });
 
   Future<void> cancelDownload(String taskId);
+
+  /// 直接从内存字节无损保存到系统相册（零临时文件落盘）
+  Future<void> saveOriginalBytesToGallery({
+    required Uint8List bytes,
+    required String fileName,
+    int? creationTimestampMs,
+  });
+
+  /// 流式拉取远程原片并无损写入系统相册（原生用完即删瞬时文件，零手机缓存残留）
+  Future<void> saveRemoteOriginalToGallery(
+    SmbSource source, {
+    required SmbEntry entry,
+    required String taskId,
+  });
 
   Future<void> saveOriginalToGallery({
     required String localFilePath,

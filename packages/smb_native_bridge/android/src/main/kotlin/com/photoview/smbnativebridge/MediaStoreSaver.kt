@@ -9,9 +9,21 @@ import java.io.File
 import java.io.FileInputStream
 
 /**
- * Android MediaStore 零重编码原片保存（保留完整原始字节流与 EXIF 元数据）
+ * Android MediaStore 零重编码原片保存（支持零落盘内存字节直存与瞬时文件写入，保留完整原始字节流与 EXIF 元数据）
  */
 object MediaStoreSaver {
+    fun saveOriginalBytes(
+        context: Context,
+        bytes: ByteArray,
+        fileName: String,
+        creationTimestampMs: Long?
+    ) {
+        require(bytes.isNotEmpty()) { "待保存的原片数据为空" }
+        saveViaMediaStore(context, fileName, creationTimestampMs) { out ->
+            out.write(bytes)
+        }
+    }
+
     fun saveOriginal(
         context: Context,
         localFilePath: String,
@@ -20,7 +32,19 @@ object MediaStoreSaver {
     ) {
         val sourceFile = File(localFilePath)
         require(sourceFile.exists()) { "待保存的原片临时文件不存在" }
+        saveViaMediaStore(context, fileName, creationTimestampMs) { out ->
+            FileInputStream(sourceFile).use { input ->
+                input.copyTo(out, bufferSize = 256 * 1024)
+            }
+        }
+    }
 
+    private fun saveViaMediaStore(
+        context: Context,
+        fileName: String,
+        creationTimestampMs: Long?,
+        writer: (java.io.OutputStream) -> Unit
+    ) {
         val mimeType = detectMimeType(fileName)
         val resolver = context.contentResolver
         val values = ContentValues().apply {
@@ -41,9 +65,7 @@ object MediaStoreSaver {
 
         try {
             resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(sourceFile).use { input ->
-                    input.copyTo(out, bufferSize = 64 * 1024)
-                }
+                writer(out)
             } ?: throw IllegalStateException("无法打开相册输出流")
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

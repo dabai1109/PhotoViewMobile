@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/services.dart';
 import 'package:smb_native_bridge/smb_native_bridge.dart';
 
@@ -121,6 +123,20 @@ class NativeSmbRepository implements SmbRepository {
   }
 
   @override
+  Future<Uint8List> readOriginalBytes(
+    SmbSource source, {
+    required SmbEntry entry,
+    required String taskId,
+  }) async {
+    final config = await _buildConfig(source);
+    return _bridge.readFileBytes(
+      config,
+      remotePath: entry.path,
+      taskId: taskId,
+    );
+  }
+
+  @override
   Future<void> downloadOriginalToFile(
     SmbSource source, {
     required SmbEntry entry,
@@ -138,6 +154,36 @@ class NativeSmbRepository implements SmbRepository {
 
   @override
   Future<void> cancelDownload(String taskId) => _bridge.cancelDownload(taskId);
+
+  @override
+  Future<void> saveOriginalBytesToGallery({
+    required Uint8List bytes,
+    required String fileName,
+    int? creationTimestampMs,
+  }) {
+    return _bridge.saveOriginalBytesToGallery(
+      bytes: bytes,
+      fileName: fileName,
+      creationTimestampMs: creationTimestampMs,
+    );
+  }
+
+  @override
+  Future<void> saveRemoteOriginalToGallery(
+    SmbSource source, {
+    required SmbEntry entry,
+    required String taskId,
+  }) async {
+    final config = await _buildConfig(source);
+    await _bridge.saveRemoteOriginalToGallery(
+      config,
+      remotePath: entry.path,
+      fileName: entry.name,
+      taskId: taskId,
+      creationTimestampMs:
+          entry.createdAtMs > 0 ? entry.createdAtMs : entry.modifiedAtMs,
+    );
+  }
 
   @override
   Future<void> saveOriginalToGallery({

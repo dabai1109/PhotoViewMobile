@@ -9,7 +9,7 @@ import '../../core/theme/app_theme.dart';
 import '../../core/widgets/toast_overlay.dart';
 import '../../data/cache/photo_cache_manager.dart';
 
-/// 极速引擎调优、磁盘/内存缓存管理、主题切换与 Windows 共享配置指南
+/// 极速引擎调优、纯内存零落盘状态、主题切换与 Windows 共享配置指南
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
@@ -23,38 +23,34 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  CacheStats? _stats;
+  late CacheStats _stats;
   bool _clearing = false;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_refreshStats());
+    _stats = widget.deps.cacheManager.computeStats();
   }
 
-  Future<void> _refreshStats() async {
-    final stats = await widget.deps.cacheManager.computeStats();
+  void _refreshStats() {
     if (mounted) {
-      setState(() => _stats = stats);
+      setState(() => _stats = widget.deps.cacheManager.computeStats());
     }
   }
 
-  Future<void> _clearAllCache() async {
+  Future<void> _clearMemoryCache() async {
     setState(() => _clearing = true);
     await widget.deps.cacheManager.clearAllCaches();
-    await _refreshStats();
+    _refreshStats();
     if (!mounted) return;
     setState(() => _clearing = false);
-    ToastOverlay.show(context, '已清空全部缩略图与原片缓存', tone: ToastTone.success);
+    ToastOverlay.show(context, '已释放全部运行内存缓存（本地磁盘零占用）', tone: ToastTone.success);
   }
 
-  Future<void> _clearOriginalCache() async {
-    setState(() => _clearing = true);
-    await widget.deps.cacheManager.clearOriginalCacheOnly();
-    await _refreshStats();
-    if (!mounted) return;
-    setState(() => _clearing = false);
-    ToastOverlay.show(context, '已释放原片临时缓存（保留缩略图秒开缓存）', tone: ToastTone.success);
+  int _normalizeConcurrencyOption(int value) {
+    if (value <= 2) return 2;
+    if (value >= 6) return 6;
+    return 4;
   }
 
   @override
@@ -63,19 +59,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('引擎与缓存设置'),
+        title: const Text('引擎与零缓存设置'),
       ),
       body: AnimatedBuilder(
         animation: widget.deps.sourceStore,
         builder: (BuildContext context, _) {
           final settings = widget.deps.sourceStore.settings;
           final stats = _stats;
+          final selectedConcurrency = _normalizeConcurrencyOption(settings.maxConcurrency);
 
           return ListView(
             padding: const EdgeInsets.fromLTRB(20, 10, 20, 36),
             children: <Widget>[
-              // 1. 极速缓存状态面板
-              const _SettingsSectionTitle(title: '缓存与流量节省'),
+              // 1. 纯内存零落盘状态面板
+              const _SettingsSectionTitle(title: '零落盘运行状态'),
               const SizedBox(height: 8),
               Container(
                 padding: const EdgeInsets.all(16),
@@ -86,54 +83,59 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 child: Column(
                   children: <Widget>[
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: palette.accentSoft,
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(CupertinoIcons.shield_lefthalf_fill,
+                              size: 16, color: palette.accent),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '纯内存浏览模式：图片绝不缓存到手机本地存储，退出页面或关闭应用即自动释放',
+                              style: TextStyle(
+                                color: palette.textPrimary,
+                                fontSize: 12,
+                                height: 1.35,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
                     Row(
                       children: <Widget>[
                         _StatCell(
-                          label: '缩略图盘缓存',
-                          value: stats == null
-                              ? '—'
-                              : MediaFormats.formatBytes(stats.diskThumbBytes),
-                          sub: stats == null ? '' : '${stats.diskThumbCount} 张',
+                          label: '缩略图内存',
+                          value: MediaFormats.formatBytes(stats.memoryThumbBytes),
+                          sub: '${stats.memoryThumbCount} 张',
                         ),
                         _StatCell(
-                          label: '原片临时缓存',
-                          value: stats == null
-                              ? '—'
-                              : MediaFormats.formatBytes(stats.diskOriginalBytes),
-                          sub: stats == null ? '' : '${stats.diskOriginalCount} 张',
+                          label: '手机磁盘缓存',
+                          value: '0 B',
+                          sub: '永不落盘',
                         ),
                         _StatCell(
                           label: 'EXIF 切片省流',
-                          value: stats == null
-                              ? '—'
-                              : MediaFormats.formatBytes(stats.estimatedBytesSaved),
-                          sub: stats == null
-                              ? ''
-                              : '命中 ${(stats.exifFastHitRate * 100).toStringAsFixed(0)}%',
+                          value: MediaFormats.formatBytes(stats.estimatedBytesSaved),
+                          sub: '命中 ${(stats.exifFastHitRate * 100).toStringAsFixed(0)}%',
                           accent: true,
                         ),
                       ],
                     ),
                     const SizedBox(height: 14),
-                    Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: OutlinedButton(
-                            onPressed: _clearing ? null : _clearOriginalCache,
-                            child: const Text('仅清原片缓存'),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: OutlinedButton(
-                            onPressed: _clearing ? null : _clearAllCache,
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: palette.danger,
-                            ),
-                            child: const Text('清空全部缓存'),
-                          ),
-                        ),
-                      ],
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _clearing ? null : _clearMemoryCache,
+                        icon: const Icon(CupertinoIcons.trash, size: 15),
+                        label: const Text('释放当前内存缓存'),
+                      ),
                     ),
                   ],
                 ),
@@ -154,7 +156,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   children: <Widget>[
                     _SwitchRow(
                       title: 'EXIF 头部切片极速加载',
-                      subtitle: '优先仅读照片前 128KB 提取内嵌缩略图，省流 95%+',
+                      subtitle: 'JPEG 优先仅读前 192KB 完整校验提取缩略图，省流 95%+ 且防灰图',
                       value: settings.preferExifHeader,
                       onChanged: (bool val) {
                         unawaited(
@@ -166,8 +168,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     const Divider(indent: 16),
                     _SwitchRow(
-                      title: '大图前后原片自动预加载',
-                      subtitle: '浏览大图时后台预取相邻 2 张原片，滑动与保存秒级完成',
+                      title: '大图下一张内存预取',
+                      subtitle: '当前原片就绪后仅在内存中预取下 1 张，不写手机存储、离开即清空',
                       value: settings.preloadAdjacentOriginals,
                       onChanged: (bool val) {
                         unawaited(
@@ -195,7 +197,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                               const Spacer(),
                               Text(
-                                '${settings.maxConcurrency} 路并发',
+                                '$selectedConcurrency 路并发',
                                 style: AppTheme.tabularDigits.copyWith(
                                   color: palette.accent,
                                   fontWeight: FontWeight.w600,
@@ -204,33 +206,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ],
                           ),
                           const SizedBox(height: 8),
-                          CupertinoSegmentedControl<int>(
-                            groupValue: settings.maxConcurrency,
-                            selectedColor: palette.accent,
-                            unselectedColor: palette.surfaceElevated,
-                            borderColor: palette.hairline,
-                            children: const <int, Widget>{
-                              4: Padding(
-                                padding: EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                                child: Text('省电 4'),
-                              ),
-                              6: Padding(
-                                padding: EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                                child: Text('均衡 6'),
-                              ),
-                              8: Padding(
-                                padding: EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                                child: Text('极速 8'),
-                              ),
-                            },
-                            onValueChanged: (int v) {
-                              widget.deps.cacheManager.updateConcurrency(v);
-                              unawaited(
-                                widget.deps.sourceStore.updateSettings(
-                                  settings.copyWith(maxConcurrency: v),
+                          SizedBox(
+                            width: double.infinity,
+                            child: CupertinoSegmentedControl<int>(
+                              groupValue: selectedConcurrency,
+                              selectedColor: palette.accent,
+                              unselectedColor: palette.surfaceElevated,
+                              borderColor: palette.hairline,
+                              children: const <int, Widget>{
+                                2: Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                                  child: Text('稳定 2'),
                                 ),
-                              );
-                            },
+                                4: Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                                  child: Text('均衡 4'),
+                                ),
+                                6: Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                                  child: Text('极速 6'),
+                                ),
+                              },
+                              onValueChanged: (int v) {
+                                widget.deps.cacheManager.updateConcurrency(v);
+                                unawaited(
+                                  widget.deps.sourceStore.updateSettings(
+                                    settings.copyWith(maxConcurrency: v),
+                                  ),
+                                );
+                              },
+                            ),
                           ),
                         ],
                       ),

@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -16,11 +16,11 @@ import '../../data/models/smb_source.dart';
 import 'widgets/exif_detail_sheet.dart';
 import 'widgets/interactive_photo_page.dart';
 
-/// 沉浸式原片大图查看器：
-/// - Hero 平滑过渡 + 单击隐藏/显示毛玻璃栏
-/// - 双指缩放 / 双击定点放大 / 单指下拉渐隐关闭
-/// - 自动预加载前后 2 张原片至本地盘缓存（滑动秒开）
-/// - 头部切片秒出 EXIF + 一键无损保存原片到系统相册
+/// 沉浸式纯内存原片大图查看器（零手机磁盘缓存）：
+/// - 进入即暂停后台缩略图排队，让当前原图 100% 独享专属 SMB 通道与 Wi-Fi 带宽
+/// - 严格先渲染当前原图，就绪后再低干扰预加载下一张至内存，杜绝预加载倒挂拖慢首图
+/// - 退出查看器立刻清空全部原图内存，绝不占用手机本地存储
+/// - 点击「保存原片」直接从内存无损写入系统相册（0 临时文件，完整保留 EXIF）
 class PhotoViewerScreen extends StatefulWidget {
   const PhotoViewerScreen({
     super.key,
@@ -52,40 +52,50 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   // 下拉关闭手势状态
   double _dragOffsetY = 0;
 
-  // 缓存每页已就绪的原片与加载进度
-  final Map<String, File> _readyOriginals = <String, File>{};
+  // 记录已就绪页（实际字节保存在 PhotoCacheManager 轻量内存 LRU 中）与加载进度
+  final Set<String> _readyPaths = <String>{};
   final Map<String, double?> _loadingProgress = <String, double?>{};
   final Map<String, Future<PhotoExif>> _exifFutures = <String, Future<PhotoExif>>{};
+  Timer? _preloadTimer;
 
   @override
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex.clamp(0, widget.photos.length - 1);
     _pageController = PageController(initialPage: _currentIndex);
-    _schedulePreloadForIndex(_currentIndex);
-    unawaited(_warmExifForIndex(_currentIndex));
+    // 立即暂停画廊缩略图排队，把全部网络带宽留给当前原图
+    widget.deps.cacheManager.pauseThumbnails();
   }
 
   @override
   void dispose() {
+    _preloadTimer?.cancel();
+    // 退出大图查看器立刻释放所有原图内存并恢复画廊缩略图加载
+    widget.deps.cacheManager.clearOriginalMemoryCache();
+    widget.deps.cacheManager.resumeThumbnails();
     _pageController.dispose();
     super.dispose();
   }
 
   SmbEntry get _currentEntry => widget.photos[_currentIndex];
 
-  void _schedulePreloadForIndex(int index) {
+  /// 仅在当前原图渲染完成后，延迟 180ms 低干扰预加载下一张至内存
+  void _scheduleNextPreloadAfterCurrentReady(int readyIndex) {
     if (!widget.deps.sourceStore.settings.preloadAdjacentOriginals) return;
-    widget.deps.cacheManager.preloadAdjacentOriginals(
-      repository: widget.deps.repositoryFor(widget.source),
-      source: widget.source,
-      photos: widget.photos,
-      currentIndex: index,
-      radius: 2,
-    );
+    if (readyIndex != _currentIndex) return;
+    _preloadTimer?.cancel();
+    _preloadTimer = Timer(const Duration(milliseconds: 180), () {
+      if (!mounted || readyIndex != _currentIndex) return;
+      widget.deps.cacheManager.preloadNextOriginalInMemory(
+        repository: widget.deps.repositoryFor(widget.source),
+        source: widget.source,
+        photos: widget.photos,
+        currentIndex: readyIndex,
+      );
+    });
   }
 
-  Future<PhotoExif> _warmExifForIndex(int index) {
+  Future<PhotoExif> _loadExifOnDemand(int index) {
     final entry = widget.photos[index];
     return _exifFutures.putIfAbsent(
       entry.path,
@@ -104,16 +114,16 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
     try {
       final repo = widget.deps.repositoryFor(widget.source);
-      final file = _readyOriginals[entry.path] ??
-          await widget.deps.cacheManager.loadOriginalFile(
+      final Uint8List bytes = widget.deps.cacheManager.getMemoryOriginal(widget.source, entry) ??
+          await widget.deps.cacheManager.loadOriginalBytes(
             repository: repo,
             source: widget.source,
             entry: entry,
           );
-      _readyOriginals[entry.path] = file;
 
-      await repo.saveOriginalToGallery(
-        localFilePath: file.path,
+      // 零临时文件直接从内存无损写入系统相册
+      await repo.saveOriginalBytesToGallery(
+        bytes: bytes,
         fileName: entry.name,
         creationTimestampMs:
             entry.createdAtMs > 0 ? entry.createdAtMs : entry.modifiedAtMs,
@@ -142,7 +152,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
         context,
         source: widget.source,
         entry: entry,
-        exifFuture: _warmExifForIndex(_currentIndex),
+        exifFuture: _loadExifOnDemand(_currentIndex),
       ),
     );
   }
@@ -151,7 +161,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final entry = _currentEntry;
-    final isOriginalReady = _readyOriginals.containsKey(entry.path);
+    final isOriginalReady = _readyPaths.contains(entry.path) ||
+        widget.deps.cacheManager.getMemoryOriginal(widget.source, entry) != null;
     final progress = _loadingProgress[entry.path];
 
     final dismissFraction = (_dragOffsetY.abs() / 240).clamp(0.0, 1.0);
@@ -197,12 +208,16 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                       : const BouncingScrollPhysics(),
                   itemCount: widget.photos.length,
                   onPageChanged: (int idx) {
+                    _preloadTimer?.cancel();
                     setState(() {
                       _currentIndex = idx;
                       _currentZoomed = false;
                     });
-                    _schedulePreloadForIndex(idx);
-                    unawaited(_warmExifForIndex(idx));
+                    final item = widget.photos[idx];
+                    if (_readyPaths.contains(item.path) ||
+                        widget.deps.cacheManager.getMemoryOriginal(widget.source, item) != null) {
+                      _scheduleNextPreloadAfterCurrentReady(idx);
+                    }
                   },
                   itemBuilder: (BuildContext _, int index) {
                     final item = widget.photos[index];
@@ -219,9 +234,10 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                           setState(() => _currentZoomed = zoomed);
                         }
                       },
-                      onOriginalReady: (File file) {
+                      onOriginalReady: (Uint8List _) {
                         if (mounted) {
-                          setState(() => _readyOriginals[item.path] = file);
+                          setState(() => _readyPaths.add(item.path));
+                          _scheduleNextPreloadAfterCurrentReady(index);
                         }
                       },
                       onProgressChanged: (double? fraction) {
@@ -348,7 +364,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                   ),
                                   const SizedBox(width: 6),
                                   Text(
-                                    isOriginalReady ? '原片已就绪' : '原片高速加载中',
+                                    isOriginalReady ? '原片已就绪（零缓存）' : '专属通道高速直读中',
                                     style: const TextStyle(
                                       color: Colors.white,
                                       fontSize: 12.5,

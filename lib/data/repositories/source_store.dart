@@ -14,7 +14,7 @@ class AppSettings {
     this.gridColumns = 3,
     this.preferExifHeader = true,
     this.thumbnailMaxPixel = 420,
-    this.maxConcurrency = 6,
+    this.maxConcurrency = 4,
     this.preloadAdjacentOriginals = true,
   });
 
@@ -25,7 +25,7 @@ class AppSettings {
       gridColumns: ((json['gridColumns'] as int?) ?? 3).clamp(3, 5),
       preferExifHeader: (json['preferExifHeader'] as bool?) ?? true,
       thumbnailMaxPixel: ((json['thumbnailMaxPixel'] as int?) ?? 420).clamp(240, 640),
-      maxConcurrency: ((json['maxConcurrency'] as int?) ?? 6).clamp(2, 10),
+      maxConcurrency: ((json['maxConcurrency'] as int?) ?? 4).clamp(2, 8),
       preloadAdjacentOriginals: (json['preloadAdjacentOriginals'] as bool?) ?? true,
     );
   }
@@ -89,7 +89,13 @@ class SourceStore extends ChangeNotifier {
 
   Future<void> init() async {
     if (_initialized) return;
-    _prefs = await SharedPreferences.getInstance();
+    try {
+      // 超时保护：防止原生持久化通道在极端异常下永久阻塞应用启动
+      _prefs = await SharedPreferences.getInstance()
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      _prefs = null;
+    }
 
     final rawSources = _prefs?.getString(_sourcesKey);
     if (rawSources != null && rawSources.isNotEmpty) {

@@ -35,7 +35,15 @@ class _SourcesScreenState extends State<SourcesScreen> {
   @override
   void initState() {
     super.initState();
-    unawaited(_scanLanHosts());
+    // 仅当用户尚未收藏任何共享源时，在首帧绘制完成后按需自动探测局域网主机；
+    // 已有收藏源的二次打开零后台端口扫描，立即直出图库列表，避免占用本地网络与线程资源
+    if (widget.deps.sourceStore.sources.isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.deps.sourceStore.sources.isEmpty) {
+          unawaited(_scanLanHosts());
+        }
+      });
+    }
   }
 
   Future<void> _scanLanHosts() async {
@@ -291,7 +299,9 @@ class _SourcesScreenState extends State<SourcesScreen> {
                               child: Text(
                                 _scanning
                                     ? '正在通过 Bonjour 与 445 端口并发探测同一 Wi-Fi 下的 Windows 共享主机...'
-                                    : '暂未发现局域网主机，请确保手机与 Windows 电脑在同一 Wi-Fi，或点击右上角「+」手动输入 IP。',
+                                    : (sources.isNotEmpty
+                                        ? '点击右上角「重新扫描」可发现局域网内新增的 Windows 共享主机，或点「+」手动输入 IP。'
+                                        : '暂未发现局域网主机，请确保手机与 Windows 电脑在同一 Wi-Fi，或点击右上角「+」手动输入 IP。'),
                                 style: TextStyle(
                                   color: palette.textSecondary,
                                   fontSize: 13,
