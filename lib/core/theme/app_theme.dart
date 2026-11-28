@@ -202,13 +202,6 @@ class AppTheme {
           textStyle: const TextStyle(fontWeight: FontWeight.w500, fontSize: 14),
         ),
       ),
-      pageTransitionsTheme: const PageTransitionsTheme(
-        builders: <TargetPlatform, PageTransitionsBuilder>{
-          TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
-          TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
-          TargetPlatform.android: CupertinoPageTransitionsBuilder(),
-        },
-      ),
     );
   }
 }

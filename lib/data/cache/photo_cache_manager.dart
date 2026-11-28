@@ -242,7 +242,7 @@ class PhotoCacheManager {
           completer.complete(null);
         }
       } finally {
-        _inFlightThumbs.remove(key);
+        unawaited(_inFlightThumbs.remove(key));
       }
     }
 
@@ -313,7 +313,7 @@ class PhotoCacheManager {
         }
         rethrow;
       } finally {
-        _inFlightOriginals.remove(key);
+        unawaited(_inFlightOriginals.remove(key));
       }
     }();
 

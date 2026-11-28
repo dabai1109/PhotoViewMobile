@@ -75,7 +75,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             padding: const EdgeInsets.fromLTRB(20, 10, 20, 36),
             children: <Widget>[
               // 1. 极速缓存状态面板
-              _SettingsSectionTitle(title: '缓存与流量节省'),
+              const _SettingsSectionTitle(title: '缓存与流量节省'),
               const SizedBox(height: 8),
               Container(
                 padding: const EdgeInsets.all(16),
@@ -142,7 +142,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const SizedBox(height: 22),
 
               // 2. 极速加载引擎调优
-              _SettingsSectionTitle(title: '极速加载引擎'),
+              const _SettingsSectionTitle(title: '极速加载引擎'),
               const SizedBox(height: 8),
               Container(
                 decoration: BoxDecoration(
@@ -242,7 +242,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const SizedBox(height: 22),
 
               // 3. 外观主题
-              _SettingsSectionTitle(title: '外观质感'),
+              const _SettingsSectionTitle(title: '外观质感'),
               const SizedBox(height: 8),
               Container(
                 padding: const EdgeInsets.all(14),
@@ -286,7 +286,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const SizedBox(height: 22),
 
               // 4. Windows 共享文件夹快速配置指南
-              _SettingsSectionTitle(title: 'Windows 共享开启速查'),
+              const _SettingsSectionTitle(title: 'Windows 共享开启速查'),
               const SizedBox(height: 8),
               Container(
                 padding: const EdgeInsets.all(16),
@@ -295,7 +295,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   borderRadius: BorderRadius.circular(18),
                   border: Border.all(color: palette.hairline),
                 ),
-                child: Column(
+                child: const Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     _GuideStep(
@@ -303,13 +303,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       title: '共享照片文件夹',
                       desc: '在 Windows 右键照片文件夹 → 属性 → 共享 → 高级共享 → 勾选「共享此文件夹」，记住共享名（如 Photos）。',
                     ),
-                    const SizedBox(height: 12),
+                    SizedBox(height: 12),
                     _GuideStep(
                       step: '02',
                       title: '确认网络配置文件为「专用」',
                       desc: '在 Windows 设置 → 网络和 Internet → WLAN 中，将当前家庭 Wi-Fi 改为「专用网络」以放行 SMB 445 端口。',
                     ),
-                    const SizedBox(height: 12),
+                    SizedBox(height: 12),
                     _GuideStep(
                       step: '03',
                       title: '填写局域网 IP 与 Windows 账户',

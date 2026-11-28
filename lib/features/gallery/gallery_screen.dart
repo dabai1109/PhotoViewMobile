@@ -275,7 +275,11 @@ class _GalleryScreenState extends State<GalleryScreen> {
           opaque: false,
           transitionDuration: const Duration(milliseconds: 260),
           reverseTransitionDuration: const Duration(milliseconds: 220),
-          pageBuilder: (BuildContext _, Animation<double> animation, _) {
+          pageBuilder: (
+            BuildContext context,
+            Animation<double> animation,
+            Animation<double> secondaryAnimation,
+          ) {
             return FadeTransition(
               opacity: animation,
               child: PhotoViewerScreen(
@@ -563,7 +567,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
                             child: ListView.separated(
                               scrollDirection: Axis.horizontal,
                               itemCount: _folders.length,
-                              separatorBuilder: (_, _) => const SizedBox(width: 8),
+                              separatorBuilder: (BuildContext context, int index) =>
+                                  const SizedBox(width: 8),
                               itemBuilder: (BuildContext _, int index) {
                                 final folder = _folders[index];
                                 return _FolderChip(
